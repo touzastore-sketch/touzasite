@@ -1098,8 +1098,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (!isJson) {
         setPinError(
           language === 'ar'
-            ? 'خدمة التحقق غير مفعّلة على هذا الدومين بعد — أعد نشر الموقع وتأكد من ضبط ADMIN_PASSWORD في إعدادات الاستضافة.'
-            : 'Admin login API is not active on this deployment yet. Re-publish and verify ADMIN_PASSWORD is set in hosting settings.'
+            ? `خدمة التحقق غير مفعّلة على هذا الدومين بعد (HTTP ${res.status}) — أعد نشر الموقع وتأكد من ضبط ADMIN_PASSWORD في إعدادات الاستضافة.`
+            : `Admin login API is not active on this deployment yet (HTTP ${res.status}). Re-publish and verify ADMIN_PASSWORD is set in hosting settings.`
         );
         return;
       }
@@ -1108,6 +1108,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (res.status === 409 && data.needsSetup) {
           setIsPasswordConfigured(false);
           setPinError('');
+          return;
+        }
+        if (data.envMissing) {
+          setPinError(
+            language === 'ar'
+              ? 'يرجى إضافة المتغير ADMIN_PASSWORD في إعدادات الاستضافة (Environment Variables) ثم إعادة النشر.'
+              : 'Please add ADMIN_PASSWORD in your hosting Environment Variables and redeploy.'
+          );
           return;
         }
         if (res.status === 429) {
