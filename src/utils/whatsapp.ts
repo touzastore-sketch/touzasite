@@ -1,4 +1,7 @@
-import { CartItem, Product, ShippingAddress } from '../types';
+import { CartItem } from '../types';
+
+export const OFFICIAL_TOUZA_WHATSAPP = '201070606272';
+export const OFFICIAL_TOUZA_WHATSAPP_DISPLAY = '01070606272';
 
 export interface WhatsAppOrderDetails {
   orderNumber: string;
@@ -24,42 +27,97 @@ export interface WhatsAppOrderDetails {
 }
 
 /**
- * Normalizes any Egyptian/International phone number for WhatsApp wa.me links
- * Default fallback is TOUZA store's official WhatsApp: 01070606272 -> 201070606272
+ * Converts Arabic-Indic (٠-٩) and Persian (۰-۹) digits to standard ASCII 0-9.
+ */
+const toAsciiDigits = (input: string): string =>
+  input
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+
+/**
+ * Bulletproof normalizer for Egyptian & international WhatsApp numbers.
+ * Strips URLs, '+', spaces, dashes, leading '00', accidental '2001...', and handles Arabic numerals.
+ * Always returns pure international digits without '+' (e.g. '201070606272') required by wa.me.
  */
 export const formatWhatsAppNumber = (rawNumber?: string): string => {
   if (!rawNumber || !rawNumber.trim()) {
-    return '201070606272';
+    return OFFICIAL_TOUZA_WHATSAPP;
   }
-  const digits = rawNumber.replace(/[^0-9]/g, '');
-  if (digits.startsWith('0')) {
+
+  let digits = toAsciiDigits(rawNumber).replace(/[^0-9]/g, '');
+  if (!digits) {
+    return OFFICIAL_TOUZA_WHATSAPP;
+  }
+
+  // Strip international 00 prefix (e.g. 00201070606272 -> 201070606272)
+  digits = digits.replace(/^00+/, '');
+
+  // Fix accidental extra zero after Egypt country code (e.g. 2001070606272 -> 201070606272)
+  if (/^2001[0-25]\d{8}$/.test(digits)) {
+    digits = '20' + digits.slice(3);
+  }
+
+  // Standard 11-digit Egyptian mobile number (e.g. 01070606272 -> 201070606272)
+  if (/^01[0-25]\d{8}$/.test(digits)) {
     return '2' + digits;
   }
-  if (digits.startsWith('20')) {
+
+  // 10-digit Egyptian mobile number missing leading 0 (e.g. 1070606272 -> 201070606272)
+  if (/^1[0-25]\d{8}$/.test(digits)) {
+    return '20' + digits;
+  }
+
+  // Valid 12-digit Egyptian international number (201XXXXXXXXX)
+  if (/^201[0-25]\d{8}$/.test(digits)) {
     return digits;
   }
-  return digits || '201070606272';
+
+  // Other valid international numbers (10-15 digits)
+  if (digits.length >= 10 && digits.length <= 15) {
+    return digits.startsWith('0') ? '2' + digits : digits;
+  }
+
+  return OFFICIAL_TOUZA_WHATSAPP;
 };
 
 /**
- * Formats a comprehensive, highly readable order message for WhatsApp
+ * Builds the official universal wa.me deep-link (no '+' sign, clean UTF-8 encoding)
+ * so iOS, Android, WhatsApp Desktop, and WhatsApp Web jump directly into the exact chat.
+ */
+export const buildWhatsAppUrl = (
+  whatsappNumber: string | undefined,
+  message?: string
+): string => {
+  const phone = formatWhatsAppNumber(whatsappNumber);
+  if (!message || !message.trim()) {
+    return `https://wa.me/${phone}`;
+  }
+  return `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
+};
+
+/**
+ * Formats a clean, reliable, universally compatible WhatsApp order message.
  */
 export const buildWhatsAppOrderMessage = (order: WhatsAppOrderDetails): string => {
-  const dateFormatted = new Date().toLocaleString('ar-EG', { dateStyle: 'medium', timeStyle: 'short' });
+  const dateFormatted = new Date().toLocaleString('ar-EG', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+
   const lines: string[] = [
-    '🛍️ *طلب شراء جديد - متجر توزا (TOUZA)*',
-    '━━━━━━━━━━━━━━━━━━━━',
-    `📌 *رقم الطلب:* #${order.orderNumber}`,
-    `📅 *تاريخ الطلب:* ${dateFormatted}`,
-    '━━━━━━━━━━━━━━━━━━━━',
-    '👤 *بيانات المستلم والتوصيل:*',
-    `• *الاسم:* ${order.customerName}`,
-    `• *رقم الهاتف للتواصل:* ${order.customerPhone}`,
-    order.governorate ? `• *المحافظة:* ${order.governorate}` : '',
-    `• *العنوان بالتفصيل:* ${order.address}${order.apartment ? ' (شقة/عمارة: ' + order.apartment + ')' : ''}`,
-    order.notes ? `• *ملاحظات العميل للتوصيل:* ${order.notes}` : '',
-    '━━━━━━━━━━━━━━━━━━━━',
-    '👕 *المنتجات المطلوبة:*',
+    '*طلب شراء جديد - متجر توزا (TOUZA)*',
+    '----------------',
+    `*رقم الطلب:* #${order.orderNumber}`,
+    `*تاريخ الطلب:* ${dateFormatted}`,
+    '----------------',
+    '*بيانات المستلم والتوصيل:*',
+    `- الاسم: ${order.customerName}`,
+    `- رقم الهاتف: ${order.customerPhone}`,
+    order.governorate ? `- المحافظة: ${order.governorate}` : '',
+    `- العنوان: ${order.address}${order.apartment ? ` (${order.apartment})` : ''}`,
+    order.notes ? `- ملاحظات: ${order.notes}` : '',
+    '----------------',
+    '*المنتجات المطلوبة:*',
   ];
 
   order.items.forEach((item, index) => {
@@ -67,49 +125,47 @@ export const buildWhatsAppOrderMessage = (order: WhatsAppOrderDetails): string =
     const specs: string[] = [];
     if (item.selectedColor) specs.push(`اللون: ${item.selectedColor}`);
     if (item.selectedSize) specs.push(`المقاس: ${item.selectedSize}`);
-    specs.push(`العدد: ${item.quantity}`);
-    specs.push(`الإجمالي: ${item.price * item.quantity} ج.م`);
-    lines.push(`   ▸ ${specs.join(' | ')}`);
+    specs.push(`الكمية: ${item.quantity}`);
+    specs.push(`السعر: ${item.price * item.quantity} ج.م`);
+    lines.push(`   ${specs.join(' | ')}`);
   });
 
-  lines.push('━━━━━━━━━━━━━━━━━━━━');
-  lines.push('💰 *ملخص الحساب المطلوب سداده:*');
-  lines.push(`• المجموع الفرعي: ${order.subtotal} ج.م`);
+  lines.push('----------------');
+  lines.push('*ملخص الحساب:*');
+  lines.push(`- المجموع الفرعي: ${order.subtotal} ج.م`);
 
   if (order.discountAmount && order.discountAmount > 0) {
     const promoLabel = order.promoCode ? ` (كود: ${order.promoCode})` : '';
-    lines.push(`• الخصم: -${order.discountAmount} ج.م${promoLabel}`);
+    lines.push(`- الخصم: -${order.discountAmount} ج.م${promoLabel}`);
   }
 
-  if (order.shippingFee > 0) {
-    lines.push(`• مصاريف الشحن: ${order.shippingFee} ج.م`);
-  } else {
-    lines.push('• مصاريف الشحن: شحن مجاني ✨');
-  }
+  lines.push(
+    order.shippingFee > 0
+      ? `- مصاريف الشحن: ${order.shippingFee} ج.م`
+      : '- مصاريف الشحن: مجاني'
+  );
 
-  lines.push(`• *المبلغ الإجمالي للدفع عند الاستلام:* ${order.total} ج.م`);
-  lines.push(`💳 *طريقة الدفع المختارة:* ${order.paymentMethod}`);
-  lines.push('━━━━━━━━━━━━━━━━━━━━');
-  lines.push('✨ برجاء تأكيد استلام الطلب وتحديد موعد الشحن والتسليم، شكراً لكم!');
+  lines.push(`- *الإجمالي النهائي:* ${order.total} ج.م`);
+  lines.push(`- *طريقة الدفع:* ${order.paymentMethod}`);
+  lines.push('----------------');
+  lines.push('برجاء تأكيد استلام الطلب وتحديد موعد الشحن.');
 
-  // Filter empty lines cleanly
-  return lines.filter((l) => l !== undefined && l !== null).join('\n');
+  return lines.filter((l) => l !== '').join('\n');
 };
 
 /**
- * Builds the complete WhatsApp URL for the order (uses api.whatsapp.com/send for universal desktop & mobile compatibility)
+ * Builds the direct WhatsApp order URL for CheckoutView using universal wa.me deep-link.
  */
 export const getWhatsAppOrderUrl = (
   whatsappNumber: string | undefined,
   order: WhatsAppOrderDetails
 ): string => {
-  const phone = formatWhatsAppNumber(whatsappNumber);
   const text = buildWhatsAppOrderMessage(order);
-  return `https://api.whatsapp.com/send?phone=${phone}&text=${encodeURIComponent(text)}`;
+  return buildWhatsAppUrl(whatsappNumber, text);
 };
 
 /**
- * Direct WhatsApp inquiry/order for a single product from ProductDetail
+ * Direct WhatsApp order link for a single product from ProductDetail.
  */
 export const getDirectProductWhatsAppUrl = (
   whatsappNumber: string | undefined,
@@ -118,23 +174,22 @@ export const getDirectProductWhatsAppUrl = (
   selectedColor?: string,
   selectedSize?: string
 ): string => {
-  const phone = formatWhatsAppNumber(whatsappNumber);
   const lines = [
-    '👋 *مرحباً توزا (TOUZA)*',
-    'أود الاستفسار والطلب المباشر للمنتج التالي:',
-    `👕 *${productName}*`,
-    `💰 *السعر:* ${price} ج.م`,
-    selectedColor ? `🎨 *اللون:* ${selectedColor}` : '',
-    selectedSize ? `📏 *المقاس:* ${selectedSize}` : '',
+    '*مرحباً توزا (TOUZA)*',
+    'أود طلب المنتج التالي مباشرة:',
+    `- *المنتج:* ${productName}`,
+    `- *السعر:* ${price} ج.م`,
+    selectedColor ? `- *اللون:* ${selectedColor}` : '',
+    selectedSize ? `- *المقاس:* ${selectedSize}` : '',
     '',
     'هل المنتج متاح للشحن؟',
-  ].filter(Boolean);
+  ].filter((l) => l !== '');
 
-  return `https://wa.me/${phone}?text=${encodeURIComponent(lines.join('\n'))}`;
+  return buildWhatsAppUrl(whatsappNumber, lines.join('\n'));
 };
 
 /**
- * Direct WhatsApp order link for the entire shopping bag straight from CartDrawer
+ * Direct WhatsApp order link for the entire shopping bag straight from CartDrawer.
  */
 export const getCartWhatsAppUrl = (
   whatsappNumber: string | undefined,
@@ -143,11 +198,10 @@ export const getCartWhatsAppUrl = (
   shippingFee: number,
   language: 'ar' | 'en' = 'ar'
 ): string => {
-  const phone = formatWhatsAppNumber(whatsappNumber);
   const total = subtotal + shippingFee;
   const lines: string[] = [
     '*طلب شراء جديد من سلة متجر توزا (TOUZA)*',
-    '━━━━━━━━━━━━━━━━━━━━',
+    '----------------',
     '*المنتجات المختارة:*',
   ];
 
@@ -160,24 +214,21 @@ export const getCartWhatsAppUrl = (
     const specs: string[] = [];
     if (item.selectedColor) specs.push(`اللون: ${item.selectedColor}`);
     if (item.selectedSize) specs.push(`المقاس: ${item.selectedSize}`);
-    specs.push(`العدد: ${item.quantity}`);
+    specs.push(`الكمية: ${item.quantity}`);
     specs.push(`السعر: ${item.product.price * item.quantity} ج.م`);
-    lines.push(`   - ${specs.join(' | ')}`);
+    lines.push(`   ${specs.join(' | ')}`);
   });
 
-  lines.push('━━━━━━━━━━━━━━━━━━━━');
-  lines.push(`• المجموع الفرعي: ${subtotal} ج.م`);
+  lines.push('----------------');
+  lines.push(`- المجموع الفرعي: ${subtotal} ج.م`);
   lines.push(
     shippingFee > 0
-      ? `• مصاريف الشحن: ${shippingFee} ج.م`
-      : '• مصاريف الشحن: مجاني'
+      ? `- مصاريف الشحن: ${shippingFee} ج.م`
+      : '- مصاريف الشحن: مجاني'
   );
-  lines.push(`• *الإجمالي المطلوب:* ${total} ج.م`);
-  lines.push('━━━━━━━━━━━━━━━━━━━━');
+  lines.push(`- *الإجمالي المطلوب:* ${total} ج.م`);
+  lines.push('----------------');
   lines.push('برجاء تأكيد الطلب وإبلاغي بموعد الشحن والتوصيل.');
 
-  return `https://api.whatsapp.com/send?phone=${phone}&text=${encodeURIComponent(
-    lines.join('\n')
-  )}`;
+  return buildWhatsAppUrl(whatsappNumber, lines.join('\n'));
 };
-

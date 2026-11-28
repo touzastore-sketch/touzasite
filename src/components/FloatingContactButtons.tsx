@@ -2,6 +2,7 @@ import React from 'react';
 import { Phone } from 'lucide-react';
 import { useLanguage } from '../context/LanguageContext';
 import { StoreSettings } from '../types';
+import { buildWhatsAppUrl } from '../utils/whatsapp';
 
 interface FloatingContactButtonsProps {
   storeSettings?: StoreSettings;
@@ -15,18 +16,20 @@ export const FloatingContactButtons: React.FC<FloatingContactButtonsProps> = ({ 
   const fallbackPhone = phoneMatch ? phoneMatch[0] : '01070606272';
 
   const phoneNumber = storeSettings?.phoneNumber?.trim() || fallbackPhone;
-  const rawWhatsapp = storeSettings?.whatsappNumber?.trim() || phoneNumber;
+  const rawWhatsapp = storeSettings?.whatsappNumber?.trim() || fallbackPhone;
 
-  const cleanWhatsapp = rawWhatsapp.replace(/[^0-9]/g, '');
-  const whatsappNum = cleanWhatsapp.startsWith('0') ? '2' + cleanWhatsapp : cleanWhatsapp;
+  const whatsappHref = buildWhatsAppUrl(
+    rawWhatsapp,
+    language === 'ar'
+      ? 'مرحباً توزا، أود الاستفسار عن المنتجات'
+      : 'Hello TOUZA, I would like to inquire about your products'
+  );
 
   return (
     <div className="fixed bottom-5 right-5 z-40 flex flex-col items-center gap-2.5 dir-ltr">
       {/* WhatsApp Direct Concierge */}
       <a
-        href={`https://wa.me/${whatsappNum}?text=${encodeURIComponent(
-          language === 'ar' ? 'مرحباً توزا، أود الاستفسار عن المنتجات' : 'Hello TOUZA, I would like to inquire about your products'
-        )}`}
+        href={whatsappHref}
         target="_blank"
         rel="noopener noreferrer"
         className="group relative flex items-center justify-center w-11 h-11 bg-[#111111] hover:bg-[#1a6b3c] text-white rounded-full shadow-md transition-colors duration-200 cursor-pointer border border-white/20"

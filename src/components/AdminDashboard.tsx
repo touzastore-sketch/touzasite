@@ -24,6 +24,7 @@ import {
   Edit,
   Copy,
   Eye,
+  EyeOff,
   Check,
   X,
   AlertTriangle,
@@ -123,17 +124,54 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 }) => {
   const { language, formatPrice } = useLanguage();
 
-  // Security Lock state
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
-    return localStorage.getItem('maison_admin_auth') === 'true';
-  });
+  // Security Lock state (server-verified in-memory Bearer session; never stored in localStorage)
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const isAuthenticated = Boolean(adminToken);
+  const [authStatusLoading, setAuthStatusLoading] = useState<boolean>(true);
+  const [isPasswordConfigured, setIsPasswordConfigured] = useState<boolean>(true);
+  const [isEnvManagedPassword, setIsEnvManagedPassword] = useState<boolean>(false);
+  const [authSubmitting, setAuthSubmitting] = useState<boolean>(false);
   const [pinInput, setPinInput] = useState('');
+  const [confirmSetupPassword, setConfirmSetupPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [pinError, setPinError] = useState('');
-  const [storedPin, setStoredPin] = useState(() => {
-    return localStorage.getItem('maison_admin_pin') || '1234';
-  });
   const [isChangingPin, setIsChangingPin] = useState(false);
+  const [currentPinInput, setCurrentPinInput] = useState('');
   const [newPin, setNewPin] = useState('');
+  const [confirmNewPin, setConfirmNewPin] = useState('');
+  const [changePinError, setChangePinError] = useState('');
+  const [changePinSuccess, setChangePinSuccess] = useState('');
+  const [showChangePassword, setShowChangePassword] = useState(false);
+
+  // Remove any legacy insecure client-side PIN keys & query server admin auth status
+  useEffect(() => {
+    try {
+      localStorage.removeItem('maison_admin_auth');
+      localStorage.removeItem('maison_admin_pin');
+    } catch {}
+
+    let cancelled = false;
+    fetch('/api/admin/status', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Status check failed'))))
+      .then((data: { configured?: boolean; envManaged?: boolean }) => {
+        if (cancelled) return;
+        setIsPasswordConfigured(Boolean(data.configured));
+        setIsEnvManagedPassword(Boolean(data.envManaged));
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setIsPasswordConfigured(true);
+          setIsEnvManagedPassword(false);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setAuthStatusLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Admin Navigation state
   const [activeTab, setActiveTab] = useState<
@@ -935,33 +973,203 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  // Authenticate Admin
-  const handlePinSubmit = (e: React.FormEvent) => {
+  // One-time first-run Admin Password Setup (only when ADMIN_PASSWORD is not configured)
+  const handleFirstRunSetup = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (pinInput === storedPin || pinInput === '1234') {
-      setIsAuthenticated(true);
-      localStorage.setItem('maison_admin_auth', 'true');
+    setPinError('');
+    if (pinInput.length < 8) {
+      setPinError(
+        language === 'ar'
+          ? 'كلمة المرور يجب أن تتكون من 8 أحرف على الأقل'
+          : 'Password must be at least 8 characters'
+      );
+      return;
+    }
+    if (pinInput !== confirmSetupPassword) {
+      setPinError(
+        language === 'ar' ? 'كلمتا المرور غير متطابقتين' : 'Passwords do not match'
+      );
+      return;
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const res = await fetch('/api/admin/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: pinInput, confirmPassword: confirmSetupPassword }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 409) {
+          setIsPasswordConfigured(true);
+          setPinError(
+            language === 'ar'
+              ? 'تم إعداد كلمة المرور بالفعل، يرجى تسجيل الدخول'
+              : 'Admin password is already configured. Please sign in.'
+          );
+        } else {
+          setPinError(
+            data.error ||
+              (language === 'ar' ? 'تعذر حفظ كلمة المرور' : 'Failed to configure password')
+          );
+        }
+        return;
+      }
+      setAdminToken(data.token);
+      setIsPasswordConfigured(true);
+      setIsEnvManagedPassword(Boolean(data.envManaged));
+      setPinInput('');
+      setConfirmSetupPassword('');
       setPinError('');
-    } else {
-      setPinError(language === 'ar' ? 'رمز الدخول غير صحيح' : 'Invalid PIN Code');
+    } catch {
+      setPinError(
+        language === 'ar' ? 'تعذر الاتصال بالخادم، حاول مجدداً' : 'Connection error. Please try again.'
+      );
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
-  const handleLogoutAdmin = () => {
-    setIsAuthenticated(false);
-    localStorage.removeItem('maison_admin_auth');
+  // Authenticate Admin via server-side verification
+  const handlePinSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinError('');
+    if (!pinInput) {
+      setPinError(language === 'ar' ? 'يرجى إدخال كلمة المرور' : 'Please enter the password');
+      return;
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: pinInput }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 409 && data.needsSetup) {
+          setIsPasswordConfigured(false);
+          setPinError('');
+          return;
+        }
+        if (res.status === 429) {
+          setPinError(
+            language === 'ar'
+              ? 'محاولات كثيرة خاطئة، يرجى المحاولة لاحقاً'
+              : 'Too many failed attempts. Please try again later.'
+          );
+          return;
+        }
+        setPinError(language === 'ar' ? 'كلمة المرور غير صحيحة' : 'Invalid password');
+        return;
+      }
+      setAdminToken(data.token);
+      setIsEnvManagedPassword(Boolean(data.envManaged));
+      setPinInput('');
+      setPinError('');
+    } catch {
+      setPinError(
+        language === 'ar' ? 'تعذر الاتصال بالخادم، حاول مجدداً' : 'Connection error. Please try again.'
+      );
+    } finally {
+      setAuthSubmitting(false);
+    }
   };
 
-  const handleChangePin = (e: React.FormEvent) => {
+  const handleLogoutAdmin = async () => {
+    const tokenToRevoke = adminToken;
+    setAdminToken(null);
+    setPinInput('');
+    setPinError('');
+    setIsChangingPin(false);
+    if (tokenToRevoke) {
+      try {
+        await fetch('/api/admin/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokenToRevoke}` },
+        });
+      } catch {}
+    }
+  };
+
+  const handleChangePin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (newPin.length >= 4) {
-      setStoredPin(newPin);
-      localStorage.setItem('maison_admin_pin', newPin);
-      setIsChangingPin(false);
+    setChangePinError('');
+    setChangePinSuccess('');
+
+    if (isEnvManagedPassword) {
+      setChangePinError(
+        language === 'ar'
+          ? 'كلمة المرور مُدارة حالياً من إعدادات السيرفر (ADMIN_PASSWORD)'
+          : 'Password is managed via the ADMIN_PASSWORD server secret.'
+      );
+      return;
+    }
+
+    if (newPin.length < 8) {
+      setChangePinError(
+        language === 'ar'
+          ? 'كلمة المرور الجديدة يجب أن تتكون من 8 أحرف على الأقل'
+          : 'New password must be at least 8 characters'
+      );
+      return;
+    }
+
+    if (newPin !== confirmNewPin) {
+      setChangePinError(
+        language === 'ar' ? 'كلمتا المرور غير متطابقتين' : 'New passwords do not match'
+      );
+      return;
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const res = await fetch('/api/admin/change-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ currentPassword: currentPinInput, newPassword: newPin }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 401 && data.error === 'Unauthorized.') {
+          setAdminToken(null);
+          setIsChangingPin(false);
+          return;
+        }
+        setChangePinError(
+          res.status === 401
+            ? language === 'ar'
+              ? 'كلمة المرور الحالية غير صحيحة'
+              : 'Current password is incorrect'
+            : data.error ||
+                (language === 'ar' ? 'تعذر تحديث كلمة المرور' : 'Failed to update password')
+        );
+        return;
+      }
+      if (data.token) {
+        setAdminToken(data.token);
+      }
+      setCurrentPinInput('');
       setNewPin('');
-      alert(language === 'ar' ? 'تم تغيير رمز الدخول بنجاح!' : 'PIN updated successfully!');
-    } else {
-      alert(language === 'ar' ? 'رمز الدخول يجب أن يتكون من 4 أرقام على الأقل' : 'PIN must be at least 4 digits');
+      setConfirmNewPin('');
+      setChangePinSuccess(
+        language === 'ar' ? 'تم تحديث كلمة المرور بنجاح!' : 'Password updated successfully!'
+      );
+      setTimeout(() => {
+        setIsChangingPin(false);
+        setChangePinSuccess('');
+      }, 1200);
+    } catch {
+      setChangePinError(
+        language === 'ar' ? 'تعذر الاتصال بالخادم، حاول مجدداً' : 'Connection error. Please try again.'
+      );
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
@@ -1789,7 +1997,7 @@ ${itemsSummary}
     return matchesSearch && matchesStar;
   });
 
-  // PIN Lock Screen
+  // Admin Password Lock / First-Run Setup Screen
   if (!isAuthenticated) {
     return (
       <div className="fixed inset-0 z-50 bg-[#000000] text-white flex items-center justify-center p-6">
@@ -1806,33 +2014,131 @@ ${itemsSummary}
               {language === 'ar' ? 'لوحة تحكم TOUZA STORE' : 'TOUZA STORE Admin Portal'}
             </h2>
             <p className="font-body text-[13px] text-[#aaaaaa] mt-2">
-              {language === 'ar'
-                ? 'أدخل رمز الدخول السري للوصول إلى إدارة الطلبات والمنتجات'
-                : 'Enter security PIN to access store management'}
+              {authStatusLoading
+                ? language === 'ar'
+                  ? 'جاري التحقق من إعدادات الحماية...'
+                  : 'Verifying security configuration...'
+                : !isPasswordConfigured
+                ? language === 'ar'
+                  ? 'إعداد أولي: قم بتعيين كلمة مرور لوحة التحكم لتفعيل الحماية (8 أحرف على الأقل)'
+                  : 'First-time setup: create your Admin Dashboard password (at least 8 characters)'
+                : language === 'ar'
+                ? 'أدخل كلمة المرور للوصول إلى إدارة الطلبات والمنتجات'
+                : 'Enter admin password to access store management'}
             </p>
           </div>
 
-          <form onSubmit={handlePinSubmit} className="space-y-4">
-            <div>
-              <input
-                type="password"
-                maxLength={8}
-                value={pinInput}
-                onChange={(e) => setPinInput(e.target.value)}
-                placeholder="••••"
-                className="w-full bg-[#1e1e1e] border border-[#444444] rounded-xl py-3 px-4 text-center font-mono text-[24px] tracking-widest text-white focus:outline-none focus:border-white transition-colors"
-                autoFocus
-              />
-              {pinError && <p className="text-[13px] text-[#ff5252] mt-2 font-body">{pinError}</p>}
+          {authStatusLoading ? (
+            <div className="py-6 flex justify-center">
+              <div className="w-7 h-7 border-2 border-white/25 border-t-white rounded-full animate-spin" />
             </div>
+          ) : !isPasswordConfigured ? (
+            <form onSubmit={handleFirstRunSetup} className="space-y-4 text-start">
+              <div>
+                <label className="block text-[12px] font-label-caps text-[#aaaaaa] mb-1.5">
+                  {language === 'ar' ? 'كلمة المرور الجديدة' : 'New Admin Password'}
+                </label>
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    minLength={8}
+                    maxLength={128}
+                    autoComplete="new-password"
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value)}
+                    placeholder="••••••••••"
+                    dir="ltr"
+                    className="w-full bg-[#1e1e1e] border border-[#444444] rounded-xl py-3 px-4 pe-11 text-center font-mono text-[16px] tracking-wider text-white focus:outline-none focus:border-white transition-colors"
+                    autoFocus
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    className="absolute inset-y-0 end-3 flex items-center text-[#999999] hover:text-white cursor-pointer"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
 
-            <button
-              type="submit"
-              className="w-full bg-white text-black py-3.5 rounded-xl font-label-caps font-bold hover:bg-[#e0e0e0] transition-colors cursor-pointer text-[14px]"
-            >
-              {language === 'ar' ? 'دخول لوحة التحكم' : 'Access Dashboard'}
-            </button>
-          </form>
+              <div>
+                <label className="block text-[12px] font-label-caps text-[#aaaaaa] mb-1.5">
+                  {language === 'ar' ? 'تأكيد كلمة المرور' : 'Confirm Password'}
+                </label>
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  minLength={8}
+                  maxLength={128}
+                  autoComplete="new-password"
+                  value={confirmSetupPassword}
+                  onChange={(e) => setConfirmSetupPassword(e.target.value)}
+                  placeholder="••••••••••"
+                  dir="ltr"
+                  className="w-full bg-[#1e1e1e] border border-[#444444] rounded-xl py-3 px-4 text-center font-mono text-[16px] tracking-wider text-white focus:outline-none focus:border-white transition-colors"
+                  required
+                />
+              </div>
+
+              {pinError && <p className="text-[13px] text-[#ff5252] text-center font-body">{pinError}</p>}
+
+              <button
+                type="submit"
+                disabled={authSubmitting}
+                className="w-full bg-white text-black py-3.5 rounded-xl font-label-caps font-bold hover:bg-[#e0e0e0] disabled:opacity-60 transition-colors cursor-pointer text-[14px]"
+              >
+                {authSubmitting
+                  ? language === 'ar'
+                    ? 'جاري الحفظ...'
+                    : 'Saving...'
+                  : language === 'ar'
+                  ? 'حفظ كلمة المرور والدخول'
+                  : 'Set Password & Enter'}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handlePinSubmit} className="space-y-4">
+              <div>
+                <div className="relative">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    maxLength={128}
+                    autoComplete="current-password"
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value)}
+                    placeholder="••••••••"
+                    dir="ltr"
+                    className="w-full bg-[#1e1e1e] border border-[#444444] rounded-xl py-3 px-4 pe-11 text-center font-mono text-[18px] tracking-wider text-white focus:outline-none focus:border-white transition-colors"
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    className="absolute inset-y-0 end-3 flex items-center text-[#999999] hover:text-white cursor-pointer"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                {pinError && <p className="text-[13px] text-[#ff5252] mt-2 font-body">{pinError}</p>}
+              </div>
+
+              <button
+                type="submit"
+                disabled={authSubmitting}
+                className="w-full bg-white text-black py-3.5 rounded-xl font-label-caps font-bold hover:bg-[#e0e0e0] disabled:opacity-60 transition-colors cursor-pointer text-[14px]"
+              >
+                {authSubmitting
+                  ? language === 'ar'
+                    ? 'جاري التحقق...'
+                    : 'Verifying...'
+                  : language === 'ar'
+                  ? 'دخول لوحة التحكم'
+                  : 'Access Dashboard'}
+              </button>
+            </form>
+          )}
 
           <button
             onClick={onCloseAdmin}
@@ -1982,12 +2288,21 @@ ${itemsSummary}
 
           <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
             <button
-              onClick={() => setIsChangingPin(true)}
+              onClick={() => {
+                setChangePinError('');
+                setChangePinSuccess('');
+                setCurrentPinInput('');
+                setNewPin('');
+                setConfirmNewPin('');
+                setIsChangingPin(true);
+              }}
               className="flex items-center gap-1 bg-white/10 hover:bg-white/20 text-white px-2 py-1.5 sm:px-3 sm:py-1.5 rounded-lg text-[11px] sm:text-[12px] font-label-caps transition-colors cursor-pointer"
-              title={language === 'ar' ? 'تغيير الرمز' : 'Change PIN'}
+              title={language === 'ar' ? 'تغيير كلمة المرور' : 'Change Password'}
             >
               <KeyRound className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-              <span className="hidden xs:inline sm:inline">{language === 'ar' ? 'تغيير الرمز' : 'Change PIN'}</span>
+              <span className="hidden xs:inline sm:inline">
+                {language === 'ar' ? 'تغيير كلمة المرور' : 'Change Password'}
+              </span>
             </button>
 
             <button
@@ -2043,43 +2358,123 @@ ${itemsSummary}
 
       {/* Main Dashboard Workspace */}
       <main className="flex-1 max-w-[1500px] w-full mx-auto p-4 sm:p-8 space-y-8">
-        {/* Change PIN Modal */}
+        {/* Change Password Modal */}
         {isChangingPin && (
           <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
             <div className="bg-white rounded-2xl p-6 max-w-md w-full space-y-4 shadow-2xl">
               <h3 className="font-display text-[20px] font-bold text-black">
-                {language === 'ar' ? 'تغيير رمز دخول لوحة التحكم' : 'Update Security PIN'}
+                {language === 'ar' ? 'تغيير كلمة مرور لوحة التحكم' : 'Update Admin Password'}
               </h3>
-              <form onSubmit={handleChangePin} className="space-y-4">
-                <div>
-                  <label className="block text-[12px] font-label-caps text-[#5e5e5c] mb-1">
-                    {language === 'ar' ? 'الرمز الجديد (4 أرقام أو أكثر)' : 'New PIN Code (4+ digits)'}
-                  </label>
-                  <input
-                    type="password"
-                    value={newPin}
-                    onChange={(e) => setNewPin(e.target.value)}
-                    placeholder="••••"
-                    className="w-full border border-[#c4c7c7] rounded-xl py-2.5 px-3 text-center text-[18px] font-mono"
-                    required
-                  />
-                </div>
-                <div className="flex gap-2">
+
+              {isEnvManagedPassword ? (
+                <div className="space-y-4">
+                  <p className="text-[13px] text-[#5e5e5c] leading-relaxed">
+                    {language === 'ar'
+                      ? 'كلمة مرور لوحة التحكم مُدارة حالياً بشكل آمن عبر متغير البيئة ADMIN_PASSWORD في إعدادات السيرفر (Settings → Secrets). لتغييرها، حدّث قيمة ADMIN_PASSWORD هناك.'
+                      : 'The admin password is currently managed via the ADMIN_PASSWORD server secret (Settings → Secrets). Update ADMIN_PASSWORD there to change it.'}
+                  </p>
                   <button
                     type="button"
                     onClick={() => setIsChangingPin(false)}
-                    className="w-1/2 border border-[#c4c7c7] py-2 rounded-xl font-label-caps text-[13px]"
+                    className="w-full bg-black text-white py-2.5 rounded-xl font-label-caps text-[13px] font-bold cursor-pointer"
                   >
-                    {language === 'ar' ? 'إلغاء' : 'Cancel'}
-                  </button>
-                  <button
-                    type="submit"
-                    className="w-1/2 bg-black text-white py-2 rounded-xl font-label-caps text-[13px] font-bold"
-                  >
-                    {language === 'ar' ? 'حفظ الرمز' : 'Save PIN'}
+                    {language === 'ar' ? 'حسناً' : 'Got it'}
                   </button>
                 </div>
-              </form>
+              ) : (
+                <form onSubmit={handleChangePin} className="space-y-4">
+                  <div>
+                    <label className="block text-[12px] font-label-caps text-[#5e5e5c] mb-1">
+                      {language === 'ar' ? 'كلمة المرور الحالية' : 'Current Password'}
+                    </label>
+                    <input
+                      type={showChangePassword ? 'text' : 'password'}
+                      value={currentPinInput}
+                      onChange={(e) => setCurrentPinInput(e.target.value)}
+                      placeholder="••••••••"
+                      dir="ltr"
+                      maxLength={128}
+                      autoComplete="current-password"
+                      className="w-full border border-[#c4c7c7] rounded-xl py-2.5 px-3 text-[15px] font-mono"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[12px] font-label-caps text-[#5e5e5c] mb-1">
+                      {language === 'ar' ? 'كلمة المرور الجديدة (8 أحرف أو أكثر)' : 'New Password (8+ characters)'}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showChangePassword ? 'text' : 'password'}
+                        value={newPin}
+                        onChange={(e) => setNewPin(e.target.value)}
+                        placeholder="••••••••••"
+                        dir="ltr"
+                        minLength={8}
+                        maxLength={128}
+                        autoComplete="new-password"
+                        className="w-full border border-[#c4c7c7] rounded-xl py-2.5 px-3 pe-10 text-[15px] font-mono"
+                        required
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowChangePassword((prev) => !prev)}
+                        className="absolute inset-y-0 end-3 flex items-center text-[#5e5e5c] hover:text-black cursor-pointer"
+                        aria-label={showChangePassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showChangePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[12px] font-label-caps text-[#5e5e5c] mb-1">
+                      {language === 'ar' ? 'تأكيد كلمة المرور الجديدة' : 'Confirm New Password'}
+                    </label>
+                    <input
+                      type={showChangePassword ? 'text' : 'password'}
+                      value={confirmNewPin}
+                      onChange={(e) => setConfirmNewPin(e.target.value)}
+                      placeholder="••••••••••"
+                      dir="ltr"
+                      minLength={8}
+                      maxLength={128}
+                      autoComplete="new-password"
+                      className="w-full border border-[#c4c7c7] rounded-xl py-2.5 px-3 text-[15px] font-mono"
+                      required
+                    />
+                  </div>
+
+                  {changePinError && (
+                    <p className="text-[13px] text-[#ba1a1a] font-body">{changePinError}</p>
+                  )}
+                  {changePinSuccess && (
+                    <p className="text-[13px] text-[#2e7d32] font-body font-semibold">{changePinSuccess}</p>
+                  )}
+
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setIsChangingPin(false)}
+                      className="w-1/2 border border-[#c4c7c7] py-2 rounded-xl font-label-caps text-[13px] cursor-pointer"
+                    >
+                      {language === 'ar' ? 'إلغاء' : 'Cancel'}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={authSubmitting}
+                      className="w-1/2 bg-black text-white py-2 rounded-xl font-label-caps text-[13px] font-bold disabled:opacity-60 cursor-pointer"
+                    >
+                      {authSubmitting
+                        ? language === 'ar'
+                          ? 'جاري الحفظ...'
+                          : 'Saving...'
+                        : language === 'ar'
+                        ? 'حفظ كلمة المرور'
+                        : 'Save Password'}
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           </div>
         )}

@@ -238,7 +238,7 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
     setStep('payment');
   };
 
-  const handlePlaceOrder = async () => {
+  const handlePlaceOrder = () => {
     setSubmitError('');
 
     if (!address.fullName.trim() || !address.phone.trim() || !address.street.trim() || !address.city.trim()) {
@@ -379,14 +379,7 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
       });
     } catch {}
 
-    // 4. Update UI state immediately
-    setOrderNumber(generatedOrderNum);
-    setWhatsappOrderUrl(generatedWaUrl);
-    setStep('confirmation');
-    onClearCart();
-    setIsSubmitting(false);
-
-    // 5. Open WhatsApp safely in a new tab without navigating inside preview iframes
+    // 4. Open WhatsApp synchronously inside the user click gesture so mobile/desktop browsers never block it
     try {
       const link = document.createElement('a');
       link.href = generatedWaUrl;
@@ -400,6 +393,13 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
         window.location.href = generatedWaUrl;
       }
     }
+
+    // 5. Update UI state immediately to confirmation screen (with direct fallback button)
+    setOrderNumber(generatedOrderNum);
+    setWhatsappOrderUrl(generatedWaUrl);
+    setStep('confirmation');
+    onClearCart();
+    setIsSubmitting(false);
   };
 
   return (
@@ -505,8 +505,8 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
             <div className="my-6 p-5 sm:p-6 bg-emerald-50 border-2 border-emerald-400 rounded-2xl shadow-sm text-center space-y-3">
               <p className="font-bold text-emerald-950 text-[15px]">
                 {language === 'ar'
-                  ? '👇 اضغط هنا لإرسال تفاصيل الطلب عبر واتساب وتأكيد الشحن فوراً:'
-                  : '👇 Click below to send your order details via WhatsApp:'}
+                  ? 'اضغط هنا لإرسال تفاصيل الطلب مباشرة إلى واتساب توزا وتأكيد الشحن فوراً:'
+                  : 'Click below to send your order details directly to TOUZA WhatsApp:'}
               </p>
               <a
                 href={whatsappOrderUrl}
@@ -515,13 +515,13 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
                 className="inline-flex items-center justify-center gap-3 w-full sm:w-auto px-8 py-4 bg-[#25D366] hover:bg-[#20ba5a] text-white font-label-caps font-bold text-[16px] rounded-xl shadow-lg hover:shadow-xl transition-all cursor-pointer transform hover:scale-[1.02] active:scale-[0.98]"
               >
                 <MessageCircle className="w-6 h-6 fill-current" />
-                <span>{language === 'ar' ? 'إرسال الطلب عبر واتساب الآن 💬' : 'Send Order to WhatsApp Now 💬'}</span>
+                <span>{language === 'ar' ? 'إرسال الطلب عبر واتساب الآن' : 'Send Order to WhatsApp Now'}</span>
                 <ExternalLink className="w-4 h-4 opacity-80" />
               </a>
-              <p className="text-[12px] text-emerald-800">
+              <p className="text-[12px] text-emerald-900 font-body tabular-nums">
                 {language === 'ar'
-                  ? 'خدمة العملاء جاهزة للرد عليك وتأكيد ميعاد التوصيل.'
-                  : 'Our customer support is ready to confirm delivery time with you.'}
+                  ? `رقم واتساب توزا الرسمي: ${activeSettings?.whatsappNumber || '01070606272'}`
+                  : `Official TOUZA WhatsApp: ${activeSettings?.whatsappNumber || '01070606272'}`}
               </p>
             </div>
           )}

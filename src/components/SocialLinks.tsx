@@ -1,5 +1,6 @@
 import React from 'react';
 import { StoreSettings } from '../types';
+import { buildWhatsAppUrl } from '../utils/whatsapp';
 
 export interface SocialLink {
   id: string;
@@ -132,8 +133,9 @@ export const SocialLinks: React.FC<SocialLinksProps> = ({
     return 'text-[#000000]/70 hover:text-[#000000] hover:scale-110 hover:bg-black/5 border-black/10';
   };
 
-  // Build active links based on storeSettings or default fallbacks
-  const waUrl = storeSettings?.socialWhatsappUrl || (storeSettings?.whatsappNumber ? `https://wa.me/${storeSettings.whatsappNumber.replace(/[^0-9]/g, '')}` : '');
+  // Build normalized wa.me URL (strips invalid '+' and ensures country code 20)
+  const rawWaSource = storeSettings?.whatsappNumber?.trim() || storeSettings?.socialWhatsappUrl?.trim();
+  const waUrl = rawWaSource ? buildWhatsAppUrl(rawWaSource) : buildWhatsAppUrl('01070606272');
 
   const activeLinks: SocialLink[] = [
     {

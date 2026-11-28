@@ -353,7 +353,7 @@ export const AppContent: React.FC = () => {
     socialFacebookUrl: '',
     socialTiktokUrl: 'https://www.tiktok.com/@eltouza95?_r=1&_t=ZS-98m1NvL2Yo3',
     socialTwitterUrl: '',
-    socialWhatsappUrl: 'https://wa.me/+201070606272',
+    socialWhatsappUrl: 'https://wa.me/201070606272',
     socialYoutubeUrl: '',
     socialSnapchatUrl: '',
     branchesAr: 'للطلب والاستفسار : 01070606272\nالعنوان : بورسعيد شارع ٢٣ يوليو امام قاعة البوريفاج\nيوجد شحن لجميع المحافظات',
