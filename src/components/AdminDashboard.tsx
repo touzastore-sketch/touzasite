@@ -102,6 +102,17 @@ interface AdminDashboardProps {
   onCloseAdmin: () => void;
 }
 
+// In-memory only admin Bearer session token for SPA navigation (never written to localStorage or sessionStorage)
+let inMemoryAdminToken: string | null = null;
+
+function cleanPasswordInput(raw: string): string {
+  return raw
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .trim();
+}
+
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   products,
   onAddProduct,
@@ -125,7 +136,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const { language, formatPrice } = useLanguage();
 
   // Security Lock state (server-verified in-memory Bearer session; never stored in localStorage)
-  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminToken, setAdminTokenState] = useState<string | null>(() => inMemoryAdminToken);
+  const setAdminToken = (token: string | null) => {
+    inMemoryAdminToken = token;
+    setAdminTokenState(token);
+  };
   const isAuthenticated = Boolean(adminToken);
   const [authStatusLoading, setAuthStatusLoading] = useState<boolean>(true);
   const [isPasswordConfigured, setIsPasswordConfigured] = useState<boolean>(true);
@@ -151,17 +166,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } catch {}
 
     let cancelled = false;
-    fetch('/api/admin/status', { cache: 'no-store' })
+    const headers: Record<string, string> = {};
+    if (inMemoryAdminToken) {
+      headers.Authorization = `Bearer ${inMemoryAdminToken}`;
+    }
+
+    fetch('/api/admin/status', { cache: 'no-store', headers })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Status check failed'))))
-      .then((data: { configured?: boolean; envManaged?: boolean }) => {
+      .then((data: { configured?: boolean; envManaged?: boolean; authenticated?: boolean }) => {
         if (cancelled) return;
         setIsPasswordConfigured(Boolean(data.configured));
         setIsEnvManagedPassword(Boolean(data.envManaged));
+        if (inMemoryAdminToken && !data.authenticated) {
+          setAdminToken(null);
+        }
       })
       .catch(() => {
         if (!cancelled) {
           setIsPasswordConfigured(true);
           setIsEnvManagedPassword(false);
+          if (inMemoryAdminToken) {
+            setAdminToken(null);
+          }
         }
       })
       .finally(() => {
@@ -977,7 +1003,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleFirstRunSetup = async (e: React.FormEvent) => {
     e.preventDefault();
     setPinError('');
-    if (pinInput.length < 8) {
+    const cleanedPassword = cleanPasswordInput(pinInput);
+    const cleanedConfirm = cleanPasswordInput(confirmSetupPassword);
+
+    if (cleanedPassword.length < 8) {
       setPinError(
         language === 'ar'
           ? 'كلمة المرور يجب أن تتكون من 8 أحرف على الأقل'
@@ -985,7 +1014,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       );
       return;
     }
-    if (pinInput !== confirmSetupPassword) {
+    if (cleanedPassword !== cleanedConfirm) {
       setPinError(
         language === 'ar' ? 'كلمتا المرور غير متطابقتين' : 'Passwords do not match'
       );
@@ -997,7 +1026,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const res = await fetch('/api/admin/setup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: pinInput, confirmPassword: confirmSetupPassword }),
+        body: JSON.stringify({ password: cleanedPassword, confirmPassword: cleanedConfirm }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -1014,6 +1043,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               (language === 'ar' ? 'تعذر حفظ كلمة المرور' : 'Failed to configure password')
           );
         }
+        return;
+      }
+      if (typeof data.token !== 'string' || data.token.length === 0) {
+        setPinError(
+          language === 'ar'
+            ? 'تعذر تفعيل جلسة الدخول من السيرفر، تأكد من تحديث الصفحة'
+            : 'Could not establish admin session. Please refresh and try again.'
+        );
         return;
       }
       setAdminToken(data.token);
@@ -1035,7 +1072,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handlePinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setPinError('');
-    if (!pinInput) {
+    const cleanedPassword = cleanPasswordInput(pinInput);
+    if (!cleanedPassword) {
       setPinError(language === 'ar' ? 'يرجى إدخال كلمة المرور' : 'Please enter the password');
       return;
     }
@@ -1045,7 +1083,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const res = await fetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: pinInput }),
+        body: JSON.stringify({ password: cleanedPassword }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -1063,6 +1101,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           return;
         }
         setPinError(language === 'ar' ? 'كلمة المرور غير صحيحة' : 'Invalid password');
+        return;
+      }
+      if (typeof data.token !== 'string' || data.token.length === 0) {
+        setPinError(
+          language === 'ar'
+            ? 'تعذر التحقق من السيرفر، تأكد من تحديث الصفحة'
+            : 'Could not verify session with server. Please refresh and try again.'
+        );
         return;
       }
       setAdminToken(data.token);
@@ -2044,6 +2090,9 @@ ${itemsSummary}
                     minLength={8}
                     maxLength={128}
                     autoComplete="new-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     value={pinInput}
                     onChange={(e) => setPinInput(e.target.value)}
                     placeholder="••••••••••"
@@ -2072,6 +2121,9 @@ ${itemsSummary}
                   minLength={8}
                   maxLength={128}
                   autoComplete="new-password"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   value={confirmSetupPassword}
                   onChange={(e) => setConfirmSetupPassword(e.target.value)}
                   placeholder="••••••••••"
@@ -2105,6 +2157,9 @@ ${itemsSummary}
                     type={showPassword ? 'text' : 'password'}
                     maxLength={128}
                     autoComplete="current-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     value={pinInput}
                     onChange={(e) => setPinInput(e.target.value)}
                     placeholder="••••••••"

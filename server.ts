@@ -22,8 +22,16 @@ let claimedAdminCredential: PasswordCredential | null = null;
 const activeSessions = new Map<string, number>();
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
+function normalizePasswordInput(raw: string): string {
+  return raw
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .trim();
+}
+
 function getEnvAdminPassword(): string {
-  return (process.env.ADMIN_PASSWORD || '').trim();
+  return normalizePasswordInput(process.env.ADMIN_PASSWORD || '');
 }
 
 function hashPassword(password: string): PasswordCredential {
@@ -46,12 +54,19 @@ function verifyEnvPassword(password: string, envPassword: string): boolean {
 }
 
 function verifyCurrentAdminPassword(password: string): boolean {
+  const normalized = normalizePasswordInput(password);
   const envPassword = getEnvAdminPassword();
   if (envPassword.length > 0) {
-    return verifyEnvPassword(password, envPassword);
+    return (
+      verifyEnvPassword(password, envPassword) ||
+      (normalized.length > 0 && verifyEnvPassword(normalized, envPassword))
+    );
   }
   if (!claimedAdminCredential) return false;
-  return verifyScryptPassword(password, claimedAdminCredential);
+  return (
+    verifyScryptPassword(password, claimedAdminCredential) ||
+    (normalized.length > 0 && verifyScryptPassword(normalized, claimedAdminCredential))
+  );
 }
 
 function pruneExpiredSessions(now: number) {
@@ -167,11 +182,13 @@ async function startServer() {
       return;
     }
 
-    const password = req.body?.password;
-    const confirmPassword = req.body?.confirmPassword;
+    const rawPassword = req.body?.password;
+    const rawConfirmPassword = req.body?.confirmPassword;
+    const password = typeof rawPassword === 'string' ? normalizePasswordInput(rawPassword) : '';
+    const confirmPassword =
+      typeof rawConfirmPassword === 'string' ? normalizePasswordInput(rawConfirmPassword) : undefined;
 
     if (
-      typeof password !== 'string' ||
       password.length < MIN_PASSWORD_LENGTH ||
       password.length > MAX_PASSWORD_LENGTH
     ) {
@@ -239,7 +256,6 @@ async function startServer() {
     }
 
     const currentPassword = req.body?.currentPassword;
-    const newPassword = req.body?.newPassword;
 
     if (
       typeof currentPassword !== 'string' ||
@@ -251,8 +267,10 @@ async function startServer() {
       return;
     }
 
+    const rawNewPassword = req.body?.newPassword;
+    const newPassword = typeof rawNewPassword === 'string' ? normalizePasswordInput(rawNewPassword) : '';
+
     if (
-      typeof newPassword !== 'string' ||
       newPassword.length < MIN_PASSWORD_LENGTH ||
       newPassword.length > MAX_PASSWORD_LENGTH
     ) {
