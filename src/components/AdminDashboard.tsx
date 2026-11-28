@@ -172,7 +172,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
 
     fetch('/api/admin/status', { cache: 'no-store', headers })
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Status check failed'))))
+      .then(async (res) => {
+        const contentType = res.headers.get('content-type') || '';
+        if (!res.ok || !contentType.includes('application/json')) {
+          throw new Error('Status API unavailable');
+        }
+        return res.json();
+      })
       .then((data: { configured?: boolean; envManaged?: boolean; authenticated?: boolean }) => {
         if (cancelled) return;
         setIsPasswordConfigured(Boolean(data.configured));
@@ -1085,7 +1091,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: cleanedPassword }),
       });
-      const data = await res.json().catch(() => ({}));
+      const contentType = res.headers.get('content-type') || '';
+      const isJson = contentType.includes('application/json');
+      const data = isJson ? await res.json().catch(() => ({})) : {};
+
+      if (!isJson) {
+        setPinError(
+          language === 'ar'
+            ? 'خدمة التحقق غير مفعّلة على هذا الدومين بعد — أعد نشر الموقع وتأكد من ضبط ADMIN_PASSWORD في إعدادات الاستضافة.'
+            : 'Admin login API is not active on this deployment yet. Re-publish and verify ADMIN_PASSWORD is set in hosting settings.'
+        );
+        return;
+      }
+
       if (!res.ok) {
         if (res.status === 409 && data.needsSetup) {
           setIsPasswordConfigured(false);
@@ -1100,7 +1118,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           );
           return;
         }
-        setPinError(language === 'ar' ? 'كلمة المرور غير صحيحة' : 'Invalid password');
+        if (res.status === 401) {
+          setPinError(language === 'ar' ? 'كلمة المرور غير صحيحة' : 'Invalid password');
+          return;
+        }
+        setPinError(
+          language === 'ar'
+            ? `تعذر التحقق من السيرفر (رمز ${res.status})`
+            : `Server verification unavailable (HTTP ${res.status})`
+        );
         return;
       }
       if (typeof data.token !== 'string' || data.token.length === 0) {

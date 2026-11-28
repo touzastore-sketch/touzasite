@@ -1,150 +1,23 @@
 import 'dotenv/config';
-import crypto from 'crypto';
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
-
-interface PasswordCredential {
-  salt: string;
-  hash: string;
-}
-
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
-const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-const MAX_LOGIN_ATTEMPTS = 10;
-const MIN_PASSWORD_LENGTH = 8;
-const MAX_PASSWORD_LENGTH = 128;
-
-const SESSION_SIGNING_KEY =
-  (process.env.ADMIN_SESSION_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
-
-let claimedAdminCredential: PasswordCredential | null = null;
-const activeSessions = new Map<string, number>();
-const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-
-function normalizePasswordInput(raw: string): string {
-  return raw
-    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
-    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
-    .trim();
-}
-
-function getEnvAdminPassword(): string {
-  return normalizePasswordInput(process.env.ADMIN_PASSWORD || '');
-}
-
-function hashPassword(password: string): PasswordCredential {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(password, salt, 64).toString('hex');
-  return { salt, hash };
-}
-
-function verifyScryptPassword(password: string, credential: PasswordCredential): boolean {
-  const derived = crypto.scryptSync(password, credential.salt, 64);
-  const expected = Buffer.from(credential.hash, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
-}
-
-function verifyEnvPassword(password: string, envPassword: string): boolean {
-  const inputDigest = crypto.createHash('sha256').update(password).digest();
-  const expectedDigest = crypto.createHash('sha256').update(envPassword).digest();
-  return crypto.timingSafeEqual(inputDigest, expectedDigest);
-}
-
-function verifyCurrentAdminPassword(password: string): boolean {
-  const normalized = normalizePasswordInput(password);
-  const envPassword = getEnvAdminPassword();
-  if (envPassword.length > 0) {
-    return (
-      verifyEnvPassword(password, envPassword) ||
-      (normalized.length > 0 && verifyEnvPassword(normalized, envPassword))
-    );
-  }
-  if (!claimedAdminCredential) return false;
-  return (
-    verifyScryptPassword(password, claimedAdminCredential) ||
-    (normalized.length > 0 && verifyScryptPassword(normalized, claimedAdminCredential))
-  );
-}
-
-function pruneExpiredSessions(now: number) {
-  for (const [sid, expiresAt] of activeSessions.entries()) {
-    if (expiresAt <= now) {
-      activeSessions.delete(sid);
-    }
-  }
-}
-
-function createSessionToken(): string {
-  const now = Date.now();
-  pruneExpiredSessions(now);
-  const sessionId = crypto.randomBytes(24).toString('hex');
-  const signature = crypto
-    .createHmac('sha256', SESSION_SIGNING_KEY)
-    .update(sessionId)
-    .digest('hex');
-  activeSessions.set(sessionId, now + SESSION_TTL_MS);
-  return `${sessionId}.${signature}`;
-}
-
-function verifyBearerToken(authHeader: string | undefined): string | null {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [sessionId, providedSig] = parts;
-  if (!sessionId || !providedSig) return null;
-
-  const expectedSig = crypto
-    .createHmac('sha256', SESSION_SIGNING_KEY)
-    .update(sessionId)
-    .digest('hex');
-
-  const providedBuf = Buffer.from(providedSig, 'utf8');
-  const expectedBuf = Buffer.from(expectedSig, 'utf8');
-  if (providedBuf.length !== expectedBuf.length) return null;
-  if (!crypto.timingSafeEqual(providedBuf, expectedBuf)) return null;
-
-  const now = Date.now();
-  pruneExpiredSessions(now);
-  const expiresAt = activeSessions.get(sessionId);
-  if (!expiresAt || expiresAt <= now) {
-    activeSessions.delete(sessionId);
-    return null;
-  }
-  return sessionId;
-}
-
-function getClientIp(req: express.Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim().length > 0) {
-    return forwarded.split(',')[0].trim();
-  }
-  return req.ip || req.socket.remoteAddress || 'unknown';
-}
-
-function isRateLimited(ip: string): boolean {
-  const now = Date.now();
-  const entry = loginAttempts.get(ip);
-  if (!entry) return false;
-  if (now >= entry.resetAt) {
-    loginAttempts.delete(ip);
-    return false;
-  }
-  return entry.count >= MAX_LOGIN_ATTEMPTS;
-}
-
-function recordFailedLogin(ip: string): void {
-  const now = Date.now();
-  const entry = loginAttempts.get(ip);
-  if (!entry || now >= entry.resetAt) {
-    loginAttempts.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
-  } else {
-    entry.count += 1;
-  }
-}
+import {
+  MAX_PASSWORD_LENGTH,
+  MIN_PASSWORD_LENGTH,
+  clearFailedLogins,
+  createSessionToken,
+  extractClientIp,
+  isAdminPasswordConfigured,
+  isEnvPasswordManaged,
+  isRateLimited,
+  normalizePasswordInput,
+  recordFailedLogin,
+  revokeBearerToken,
+  setClaimedAdminPassword,
+  verifyBearerToken,
+  verifyCurrentAdminPassword,
+} from './lib/adminAuth';
 
 async function startServer() {
   const app = express();
@@ -169,15 +42,15 @@ async function startServer() {
 
   // Admin Auth Status
   app.get('/api/admin/status', (req, res) => {
-    const envManaged = getEnvAdminPassword().length > 0;
-    const configured = envManaged || claimedAdminCredential !== null;
+    const envManaged = isEnvPasswordManaged();
+    const configured = isAdminPasswordConfigured();
     const authenticated = verifyBearerToken(req.headers.authorization) !== null;
     res.json({ configured, envManaged, authenticated });
   });
 
   // One-time first-run admin password setup/claim route (locked once claimed or when ADMIN_PASSWORD is set)
   app.post('/api/admin/setup', (req, res) => {
-    if (getEnvAdminPassword().length > 0 || claimedAdminCredential !== null) {
+    if (isAdminPasswordConfigured()) {
       res.status(409).json({ error: 'Admin password is already configured.' });
       return;
     }
@@ -188,10 +61,7 @@ async function startServer() {
     const confirmPassword =
       typeof rawConfirmPassword === 'string' ? normalizePasswordInput(rawConfirmPassword) : undefined;
 
-    if (
-      password.length < MIN_PASSWORD_LENGTH ||
-      password.length > MAX_PASSWORD_LENGTH
-    ) {
+    if (password.length < MIN_PASSWORD_LENGTH || password.length > MAX_PASSWORD_LENGTH) {
       res.status(400).json({
         error: `Password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters.`,
       });
@@ -203,21 +73,21 @@ async function startServer() {
       return;
     }
 
-    claimedAdminCredential = hashPassword(password);
+    setClaimedAdminPassword(password);
     const token = createSessionToken();
     res.status(201).json({ token, envManaged: false });
   });
 
   // Admin Login
   app.post('/api/admin/login', (req, res) => {
-    const clientIp = getClientIp(req);
+    const clientIp = extractClientIp(req.headers['x-forwarded-for'], req.ip || req.socket.remoteAddress);
     if (isRateLimited(clientIp)) {
       res.status(429).json({ error: 'Too many failed attempts. Please try again later.' });
       return;
     }
 
-    const envManaged = getEnvAdminPassword().length > 0;
-    if (!envManaged && claimedAdminCredential === null) {
+    const envManaged = isEnvPasswordManaged();
+    if (!isAdminPasswordConfigured()) {
       res.status(409).json({ error: 'Admin password has not been set yet.', needsSetup: true });
       return;
     }
@@ -235,20 +105,19 @@ async function startServer() {
       return;
     }
 
-    loginAttempts.delete(clientIp);
+    clearFailedLogins(clientIp);
     const token = createSessionToken();
     res.json({ token, envManaged });
   });
 
   // Admin Change Password (authenticated; only when not overridden by process.env.ADMIN_PASSWORD)
   app.post('/api/admin/change-password', (req, res) => {
-    const sessionId = verifyBearerToken(req.headers.authorization);
-    if (!sessionId) {
+    if (!verifyBearerToken(req.headers.authorization)) {
       res.status(401).json({ error: 'Unauthorized.' });
       return;
     }
 
-    if (getEnvAdminPassword().length > 0) {
+    if (isEnvPasswordManaged()) {
       res.status(403).json({
         error: 'Admin password is managed by the ADMIN_PASSWORD environment secret.',
       });
@@ -256,7 +125,6 @@ async function startServer() {
     }
 
     const currentPassword = req.body?.currentPassword;
-
     if (
       typeof currentPassword !== 'string' ||
       currentPassword.length === 0 ||
@@ -270,28 +138,22 @@ async function startServer() {
     const rawNewPassword = req.body?.newPassword;
     const newPassword = typeof rawNewPassword === 'string' ? normalizePasswordInput(rawNewPassword) : '';
 
-    if (
-      newPassword.length < MIN_PASSWORD_LENGTH ||
-      newPassword.length > MAX_PASSWORD_LENGTH
-    ) {
+    if (newPassword.length < MIN_PASSWORD_LENGTH || newPassword.length > MAX_PASSWORD_LENGTH) {
       res.status(400).json({
         error: `New password must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters.`,
       });
       return;
     }
 
-    claimedAdminCredential = hashPassword(newPassword);
-    activeSessions.clear();
+    setClaimedAdminPassword(newPassword);
+    revokeBearerToken(req.headers.authorization);
     const token = createSessionToken();
     res.json({ token });
   });
 
   // Admin Logout
   app.post('/api/admin/logout', (req, res) => {
-    const sessionId = verifyBearerToken(req.headers.authorization);
-    if (sessionId) {
-      activeSessions.delete(sessionId);
-    }
+    revokeBearerToken(req.headers.authorization);
     res.json({ ok: true });
   });
 
