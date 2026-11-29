@@ -18,6 +18,7 @@ import {
   verifyBearerToken,
   verifyCurrentAdminPassword,
 } from './lib/adminAuth';
+import { executeAdminDbRequest } from './lib/adminDb';
 
 async function startServer() {
   const app = express();
@@ -33,6 +34,7 @@ async function startServer() {
     next();
   });
 
+  app.use('/api/admin/db', express.json({ limit: '1mb' }));
   app.use('/api', express.json({ limit: '16kb' }));
 
   // API Health Endpoint
@@ -155,6 +157,16 @@ async function startServer() {
   app.post('/api/admin/logout', (req, res) => {
     revokeBearerToken(req.headers.authorization);
     res.json({ ok: true });
+  });
+
+  // Admin Firestore DB Proxy (Bearer-protected, collection & op allowlisted)
+  app.post('/api/admin/db', async (req, res) => {
+    if (!verifyBearerToken(req.headers.authorization)) {
+      res.status(401).json({ error: 'Unauthorized.' });
+      return;
+    }
+    const result = await executeAdminDbRequest(req.body);
+    res.status(result.status).json(result.payload);
   });
 
   // Vite middleware for development vs static serve for production

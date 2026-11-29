@@ -55,8 +55,6 @@ import {
   SavedOrder,
   getAllOrdersAdmin,
   subscribeToOrdersAdmin,
-  subscribeToUsersAdmin,
-  TouzaUser,
   updateOrderStatusAdmin,
   deleteOrderAdmin,
   SavedReview,
@@ -80,6 +78,7 @@ import {
   safeJsonStringify,
 } from '../firebase';
 import { ProductImageManagerModal } from './ProductImageManagerModal';
+import { getAdminBearerToken, setAdminBearerToken } from '../utils/adminDbClient';
 
 interface AdminDashboardProps {
   products: Product[];
@@ -101,9 +100,6 @@ interface AdminDashboardProps {
   onUpdateStoreSettings: (settings: StoreSettings) => void;
   onCloseAdmin: () => void;
 }
-
-// In-memory only admin Bearer session token for SPA navigation (never written to localStorage or sessionStorage)
-let inMemoryAdminToken: string | null = null;
 
 function cleanPasswordInput(raw: string): string {
   return raw
@@ -136,9 +132,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const { language, formatPrice } = useLanguage();
 
   // Security Lock state (server-verified in-memory Bearer session; never stored in localStorage)
-  const [adminToken, setAdminTokenState] = useState<string | null>(() => inMemoryAdminToken);
+  const [adminToken, setAdminTokenState] = useState<string | null>(() => getAdminBearerToken());
   const setAdminToken = (token: string | null) => {
-    inMemoryAdminToken = token;
+    setAdminBearerToken(token);
     setAdminTokenState(token);
   };
   const isAuthenticated = Boolean(adminToken);
@@ -166,9 +162,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } catch {}
 
     let cancelled = false;
+    const currentToken = getAdminBearerToken();
     const headers: Record<string, string> = {};
-    if (inMemoryAdminToken) {
-      headers.Authorization = `Bearer ${inMemoryAdminToken}`;
+    if (currentToken) {
+      headers.Authorization = `Bearer ${currentToken}`;
     }
 
     fetch('/api/admin/status', { cache: 'no-store', headers })
@@ -183,7 +180,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (cancelled) return;
         setIsPasswordConfigured(Boolean(data.configured));
         setIsEnvManagedPassword(Boolean(data.envManaged));
-        if (inMemoryAdminToken && !data.authenticated) {
+        if (getAdminBearerToken() && !data.authenticated) {
           setAdminToken(null);
         }
       })
@@ -191,7 +188,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (!cancelled) {
           setIsPasswordConfigured(true);
           setIsEnvManagedPassword(false);
-          if (inMemoryAdminToken) {
+          if (getAdminBearerToken()) {
             setAdminToken(null);
           }
         }
@@ -217,9 +214,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [batchUploadProgressText, setBatchUploadProgressText] = useState('');
   const [isUploadingCategoryImage, setIsUploadingCategoryImage] = useState(false);
   const [isUploadingPhilosophyImage, setIsUploadingPhilosophyImage] = useState(false);
-
-  // Firestore Live Users (kept minimal for order references)
-  const [users, setUsers] = useState<TouzaUser[]>([]);
 
   // Newsletter & Subscribers state
   const [subscribers, setSubscribers] = useState<NewsletterSubscriber[]>(() => {
@@ -726,11 +720,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setLoadingOrders(false);
       });
 
-      // Real-time listener for Users
-      const unsubUsers = subscribeToUsersAdmin((latestUsers) => {
-        setUsers(latestUsers);
-      });
-
       // Real-time listener for Reviews
       const unsubReviews = subscribeToReviews((latestReviews) => {
         setReviews(latestReviews);
@@ -772,7 +761,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       return () => {
         unsubOrders();
-        unsubUsers();
         unsubReviews();
         unsubNewsletter();
         unsubCampaigns();

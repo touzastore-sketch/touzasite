@@ -20,13 +20,11 @@ import {
   memoryLocalCache,
   setLogLevel,
   collection,
-  collectionGroup,
   doc,
   getDoc,
   getDocFromServer,
   setDoc,
   deleteDoc,
-  updateDoc,
   getDocs,
   getDocsFromServer,
   onSnapshot,
@@ -41,6 +39,13 @@ import { DEFAULT_CATEGORIES, CATEGORIES_VERSION } from './data/defaultCategories
 import { PRODUCTS, CATALOG_VERSION } from './data/products';
 import { Category, Product, StoreSettings, PromoCode, TouzaUser } from './types';
 import { ensureAutoOptimizedCloudinaryUrl } from './utils/cloudinary';
+import {
+  adminDbRequest,
+  getAdminBearerToken,
+  AdminDbListResponse,
+  AdminDbGetResponse,
+  AdminDbWriteResponse,
+} from './utils/adminDbClient';
 export type { TouzaUser };
 
 // Initialize Firebase
@@ -565,46 +570,55 @@ export const subscribeToUsersAdmin = (
   }
 };
 
-// Real-time Orders Listener for Admin Dashboard
+// Real-time Orders Listener for Admin Dashboard (backed by POST /api/admin/db polling)
 export const subscribeToOrdersAdmin = (
   callback: (orders: SavedOrder[]) => void
 ): (() => void) => {
-  try {
-    const ordersRef = collection(db, 'orders');
-    const unsubscribe = onSnapshot(
-      ordersRef,
-      (snapshot) => {
-        const orders: SavedOrder[] = [];
-        snapshot.forEach((docSnap) => {
-          orders.push(cleanOrderObject({ id: docSnap.id, ...docSnap.data() }));
-        });
-        orders.sort((a, b) => {
-          const timeA = typeof a.createdAt === 'string' ? new Date(a.createdAt).getTime() : 0;
-          const timeB = typeof b.createdAt === 'string' ? new Date(b.createdAt).getTime() : 0;
-          return timeB - timeA;
-        });
+  let isActive = true;
+  let inFlight = false;
 
-        // Filter out any locally deleted orders
-        let finalOrders = orders;
-        try {
-          const deletedOrders: string[] = JSON.parse(localStorage.getItem('maison_deleted_orders') || '[]');
-          if (deletedOrders.length > 0) {
-            finalOrders = orders.filter((o) => !deletedOrders.includes(o.id) && !deletedOrders.includes(o.orderNumber));
-          }
-        } catch {}
-
-        localStorage.setItem('maison_orders_cache', safeJsonStringify(finalOrders));
-        callback(finalOrders);
-      },
-      (error) => {
-        console.warn('Realtime orders listener error:', error);
+  const pollOrders = async () => {
+    if (!isActive || inFlight || !getAdminBearerToken()) return;
+    inFlight = true;
+    try {
+      const orders = await getAllOrdersAdmin();
+      if (isActive) {
+        callback(orders);
       }
-    );
-    return unsubscribe;
-  } catch (err) {
-    console.error('Could not start realtime orders listener:', err);
-    return () => {};
+    } catch (error) {
+      console.warn('Admin orders sync error:', error);
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  void pollOrders();
+
+  const intervalId = typeof window !== 'undefined'
+    ? window.setInterval(() => {
+        if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+          void pollOrders();
+        }
+      }, 15000)
+    : undefined;
+
+  const handleFocus = () => {
+    void pollOrders();
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', handleFocus);
   }
+
+  return () => {
+    isActive = false;
+    if (intervalId !== undefined && typeof window !== 'undefined') {
+      window.clearInterval(intervalId);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', handleFocus);
+    }
+  };
 };
 
 // Sign out
@@ -748,6 +762,27 @@ export const saveUserOrder = async (
 // Get User Orders strictly for logged-in User using query with where('userId', '==', userId)
 export const getUserOrders = async (userId: string): Promise<SavedOrder[]> => {
   if (!userId) return [];
+
+  // When called from an authenticated admin session, read via POST /api/admin/db
+  if (getAdminBearerToken()) {
+    try {
+      const res = await adminDbRequest<AdminDbListResponse<any>>({
+        op: 'list',
+        collection: 'orders',
+        where: { field: 'userId', op: '==', value: userId },
+      });
+      const orders = (res.items || []).map((item) => cleanOrderObject(item));
+      orders.sort((a, b) => {
+        const timeA = typeof a.createdAt === 'string' ? new Date(a.createdAt).getTime() : 0;
+        const timeB = typeof b.createdAt === 'string' ? new Date(b.createdAt).getTime() : 0;
+        return timeB - timeA;
+      });
+      return orders;
+    } catch (error) {
+      console.error('Failed to get customer orders via admin API:', error);
+      return [];
+    }
+  }
   
   try {
     const ordersRef = collection(db, 'orders');
@@ -804,23 +839,12 @@ export const getUserOrders = async (userId: string): Promise<SavedOrder[]> => {
 // Admin: Get All Orders across all users
 export const getAllOrdersAdmin = async (): Promise<SavedOrder[]> => {
   try {
-    const ordersRef = collection(db, 'orders');
-    const snapshot = await fetchWithTimeout(getDocs(ordersRef));
-    const orders: SavedOrder[] = [];
-    snapshot.forEach((docSnap) => {
-      orders.push(cleanOrderObject({ id: docSnap.id, ...docSnap.data() }));
+    const res = await adminDbRequest<AdminDbListResponse<any>>({
+      op: 'list',
+      collection: 'orders',
     });
 
-    // If top-level orders is empty, try collection group query
-    if (orders.length === 0) {
-      try {
-        const ordersGroup = collectionGroup(db, 'orders');
-        const groupSnap = await fetchWithTimeout(getDocs(ordersGroup));
-        groupSnap.forEach((docSnap) => {
-          orders.push(cleanOrderObject({ id: docSnap.id, ...docSnap.data() }));
-        });
-      } catch {}
-    }
+    let orders: SavedOrder[] = (res.items || []).map((item) => cleanOrderObject(item));
 
     // Sort in memory by createdAt descending
     orders.sort((a, b) => {
@@ -828,9 +852,15 @@ export const getAllOrdersAdmin = async (): Promise<SavedOrder[]> => {
       const timeB = typeof b.createdAt === 'string' ? new Date(b.createdAt).getTime() : 0;
       return timeB - timeA;
     });
-    if (orders.length > 0) {
+
+    try {
+      const deletedOrders: string[] = JSON.parse(localStorage.getItem('maison_deleted_orders') || '[]');
+      if (deletedOrders.length > 0) {
+        orders = orders.filter((o) => !deletedOrders.includes(o.id) && !deletedOrders.includes(o.orderNumber));
+      }
       localStorage.setItem('maison_orders_cache', safeJsonStringify(orders));
-    }
+    } catch {}
+
     return orders;
   } catch (error) {
     console.warn('Notice: Fetching admin orders issue, falling back to cache:', error);
@@ -844,20 +874,24 @@ export const getAllOrdersAdmin = async (): Promise<SavedOrder[]> => {
 
 // Admin: Update Order Status
 export const updateOrderStatusAdmin = async (
-  userId: string,
+  _userId: string,
   orderId: string,
   newStatus: SavedOrder['status']
 ) => {
   try {
-    // Update top-level orders doc
-    const orderDocRef = doc(db, 'orders', orderId);
-    await updateDoc(orderDocRef, { status: newStatus }).catch(() => {});
+    await adminDbRequest({
+      op: 'update',
+      collection: 'orders',
+      id: orderId,
+      data: { status: newStatus },
+    });
 
-    // Also update subcollection doc if exists
-    if (userId) {
-      const userOrderDocRef = doc(db, 'users', userId, 'orders', orderId);
-      await updateDoc(userOrderDocRef, { status: newStatus }).catch(() => {});
-    }
+    try {
+      const cachedOrders: SavedOrder[] = JSON.parse(localStorage.getItem('maison_orders_cache') || '[]');
+      const updated = cachedOrders.map((o) => (o.id === orderId ? { ...o, status: newStatus } : o));
+      localStorage.setItem('maison_orders_cache', safeJsonStringify(updated));
+    } catch {}
+
     return true;
   } catch (error) {
     console.error('Failed to update order status:', error);
@@ -866,15 +900,13 @@ export const updateOrderStatusAdmin = async (
 };
 
 // Admin: Delete Order
-export const deleteOrderAdmin = async (userId: string, orderId: string) => {
+export const deleteOrderAdmin = async (_userId: string, orderId: string) => {
   try {
-    const orderDocRef = doc(db, 'orders', orderId);
-    await deleteDoc(orderDocRef).catch(() => {});
-
-    if (userId) {
-      const userOrderDocRef = doc(db, 'users', userId, 'orders', orderId);
-      await deleteDoc(userOrderDocRef).catch(() => {});
-    }
+    await adminDbRequest({
+      op: 'delete',
+      collection: 'orders',
+      id: orderId,
+    });
 
     try {
       const cachedOrders: SavedOrder[] = JSON.parse(localStorage.getItem('maison_orders_cache') || '[]');
@@ -886,13 +918,6 @@ export const deleteOrderAdmin = async (userId: string, orderId: string) => {
         deletedOrders.push(orderId);
         localStorage.setItem('maison_deleted_orders', safeJsonStringify(deletedOrders));
       }
-    } catch {}
-
-    try {
-      await setDoc(doc(db, 'deleted_orders', orderId), {
-        orderId,
-        deletedAt: new Date().toISOString(),
-      }, { merge: true });
     } catch {}
 
     return true;
@@ -987,6 +1012,48 @@ export const getAllReviews = async (): Promise<SavedReview[]> => {
   );
   const deletedSet = new Set(deletedRevsLocal.map((id) => id.trim()));
 
+  if (getAdminBearerToken()) {
+    try {
+      const res = await adminDbRequest<AdminDbListResponse<any>>({
+        op: 'list',
+        collection: 'reviews',
+      });
+      const reviews: SavedReview[] = [];
+      for (const item of res.items || []) {
+        const docId = String(item?.id || '').trim();
+        if (!docId || deletedSet.has(docId)) continue;
+        const createdAt =
+          typeof item.createdAt === 'string' && item.createdAt.trim()
+            ? item.createdAt.trim()
+            : new Date().toISOString();
+        reviews.push({ ...item, createdAt, id: docId } as SavedReview);
+      }
+
+      reviews.sort((a, b) => {
+        const timeA = typeof a.createdAt === 'string' ? new Date(a.createdAt).getTime() : 0;
+        const timeB = typeof b.createdAt === 'string' ? new Date(b.createdAt).getTime() : 0;
+        return timeB - timeA;
+      });
+
+      try {
+        localStorage.setItem('maison_reviews_cache', safeJsonStringify(reviews));
+      } catch {}
+
+      return reviews;
+    } catch (error) {
+      console.warn('Using offline fallback for admin reviews:', error);
+      try {
+        const cached = JSON.parse(localStorage.getItem('maison_reviews_cache') || '[]');
+        if (Array.isArray(cached)) {
+          return cached.filter((r: SavedReview) => !deletedSet.has(r.id));
+        }
+        return DEFAULT_REVIEWS.filter((r) => !deletedSet.has(r.id));
+      } catch {
+        return DEFAULT_REVIEWS.filter((r) => !deletedSet.has(r.id));
+      }
+    }
+  }
+
   try {
     const deletedSnap = await fetchWithTimeout(getDocs(collection(db, 'deleted_reviews')));
     deletedSnap.forEach((d) => {
@@ -1042,11 +1109,14 @@ export const getAllReviews = async (): Promise<SavedReview[]> => {
 // Delete Review (Admin)
 export const deleteReviewAdmin = async (
   reviewId: string,
-  allCurrentReviews?: SavedReview[]
+  _allCurrentReviews?: SavedReview[]
 ): Promise<boolean> => {
   try {
-    const reviewDocRef = doc(db, 'reviews', reviewId);
-    await deleteDoc(reviewDocRef).catch(() => {});
+    await adminDbRequest({
+      op: 'delete',
+      collection: 'reviews',
+      id: reviewId,
+    });
 
     try {
       const cached = JSON.parse(localStorage.getItem('maison_reviews_cache') || '[]');
@@ -1060,13 +1130,6 @@ export const deleteReviewAdmin = async (
       }
     } catch {}
 
-    try {
-      await setDoc(doc(db, 'deleted_reviews', reviewId), {
-        reviewId,
-        deletedAt: new Date().toISOString(),
-      }, { merge: true });
-    } catch {}
-
     return true;
   } catch (error) {
     console.error('Failed to delete review:', error);
@@ -1078,11 +1141,16 @@ export const deleteReviewAdmin = async (
 export const updateReviewAdmin = async (
   reviewId: string,
   updatedData: Partial<FirestoreReviewData>,
-  allCurrentReviews?: SavedReview[]
+  _allCurrentReviews?: SavedReview[]
 ): Promise<boolean> => {
   try {
-    const reviewDocRef = doc(db, 'reviews', reviewId);
-    await setDoc(reviewDocRef, updatedData, { merge: true });
+    await adminDbRequest({
+      op: 'set',
+      collection: 'reviews',
+      id: reviewId,
+      data: sanitizeForFirestore(updatedData),
+      merge: true,
+    });
 
     try {
       const cached = JSON.parse(localStorage.getItem('maison_reviews_cache') || '[]');
@@ -1099,11 +1167,9 @@ export const updateReviewAdmin = async (
 
 export const addReviewAdmin = async (
   reviewData: Partial<FirestoreReviewData>,
-  allCurrentReviews?: SavedReview[]
+  _allCurrentReviews?: SavedReview[]
 ): Promise<SavedReview> => {
-  const reviewRef = doc(collection(db, 'reviews'));
-  const fullReview: SavedReview = {
-    id: reviewRef.id,
+  const payload = {
     productId: reviewData.productId || '',
     productTitle: reviewData.productTitle || '',
     rating: reviewData.rating || 5,
@@ -1115,7 +1181,16 @@ export const addReviewAdmin = async (
     createdAt: new Date().toISOString(),
   };
 
-  await setDoc(reviewRef, fullReview);
+  const res = await adminDbRequest<AdminDbWriteResponse<SavedReview>>({
+    op: 'add',
+    collection: 'reviews',
+    data: sanitizeForFirestore(payload),
+  });
+
+  const fullReview: SavedReview = {
+    ...payload,
+    id: res.id,
+  };
 
   try {
     const cached = JSON.parse(localStorage.getItem('maison_reviews_cache') || '[]');
@@ -1129,24 +1204,33 @@ export const addReviewAdmin = async (
 // Reset to Default Reviews (Admin)
 export const resetDefaultReviewsAdmin = async (): Promise<SavedReview[]> => {
   try {
-    const reviewsRef = collection(db, 'reviews');
-    const snapshot = await getDocs(reviewsRef);
-    const deletePromises: Promise<void>[] = [];
-    snapshot.forEach((docSnap) => {
-      deletePromises.push(deleteDoc(doc(db, 'reviews', docSnap.id)));
+    const listRes = await adminDbRequest<AdminDbListResponse<any>>({
+      op: 'list',
+      collection: 'reviews',
     });
+    const deletePromises = (listRes.items || [])
+      .filter((item) => item && item.id)
+      .map((item) =>
+        adminDbRequest({
+          op: 'delete',
+          collection: 'reviews',
+          id: String(item.id),
+        })
+      );
     await Promise.all(deletePromises);
 
-    // Clear deleted reviews tracking
     try {
       localStorage.removeItem('maison_deleted_reviews');
-      const delSnap = await getDocs(collection(db, 'deleted_reviews'));
-      delSnap.forEach((d) => deleteDoc(doc(db, 'deleted_reviews', d.id)).catch(() => {}));
     } catch {}
 
     // Seed default reviews
     for (const r of DEFAULT_REVIEWS) {
-      await setDoc(doc(db, 'reviews', r.id), r);
+      await adminDbRequest({
+        op: 'set',
+        collection: 'reviews',
+        id: r.id,
+        data: sanitizeForFirestore(r),
+      });
     }
 
     try {
@@ -1434,9 +1518,13 @@ export const saveCategoryAdmin = async (
   } catch {}
 
   try {
-    const catsRef = collection(db, 'categories');
-    const catDocRef = doc(catsRef, newCatId);
-    await setDoc(catDocRef, sanitizeForFirestore(newCat), { merge: true });
+    await adminDbRequest({
+      op: 'set',
+      collection: 'categories',
+      id: newCatId,
+      data: sanitizeForFirestore(newCat),
+      merge: true,
+    });
   } catch (error) {
     console.error('Failed to save category in Firestore:', error);
     throw error;
@@ -1464,8 +1552,13 @@ export const updateCategoryAdmin = async (
   } catch {}
 
   try {
-    const catDocRef = doc(db, 'categories', categoryId);
-    await setDoc(catDocRef, sanitizeForFirestore(sanitizedUpdatedData), { merge: true });
+    await adminDbRequest({
+      op: 'set',
+      collection: 'categories',
+      id: categoryId,
+      data: sanitizeForFirestore(sanitizedUpdatedData),
+      merge: true,
+    });
   } catch (error) {
     console.error('Failed to update category in Firestore:', error);
     throw error;
@@ -1486,8 +1579,11 @@ export const deleteCategoryAdmin = async (
   } catch {}
 
   try {
-    const catDocRef = doc(db, 'categories', categoryId);
-    await deleteDoc(catDocRef);
+    await adminDbRequest({
+      op: 'delete',
+      collection: 'categories',
+      id: categoryId,
+    });
   } catch (error) {
     console.error('Failed to delete category from Firestore:', error);
     throw error;
@@ -1500,12 +1596,19 @@ export const deleteCategoryAdmin = async (
 
 export const resetDefaultCategoriesAdmin = async (): Promise<Category[]> => {
   try {
-    const catsRef = collection(db, 'categories');
-    const snapshot = await getDocs(catsRef);
-    const deletePromises: Promise<void>[] = [];
-    snapshot.forEach((docSnap) => {
-      deletePromises.push(deleteDoc(doc(db, 'categories', docSnap.id)));
+    const listRes = await adminDbRequest<AdminDbListResponse<any>>({
+      op: 'list',
+      collection: 'categories',
     });
+    const deletePromises = (listRes.items || [])
+      .filter((item) => item && item.id)
+      .map((item) =>
+        adminDbRequest({
+          op: 'delete',
+          collection: 'categories',
+          id: String(item.id),
+        })
+      );
     await Promise.all(deletePromises);
 
     const defaultCats = DEFAULT_CATEGORIES.map((c) => ({
@@ -1514,7 +1617,13 @@ export const resetDefaultCategoriesAdmin = async (): Promise<Category[]> => {
     }));
 
     for (const c of defaultCats) {
-      await setDoc(doc(db, 'categories', c.id), sanitizeForFirestore(c), { merge: true });
+      await adminDbRequest({
+        op: 'set',
+        collection: 'categories',
+        id: c.id,
+        data: sanitizeForFirestore(c),
+        merge: true,
+      });
     }
     try {
       localStorage.setItem('maison_categories', safeJsonStringify(defaultCats));
@@ -1599,26 +1708,14 @@ export const getNewsletterSubscribers = async (): Promise<NewsletterSubscriber[]
   const deletedSet = new Set(deletedEmailsLocal.map((e) => e.trim().toLowerCase()));
 
   try {
-    const deletedSnap = await fetchWithTimeout(getDocs(collection(db, 'deleted_subscribers')));
-    deletedSnap.forEach((d) => {
-      const email = d.data()?.email || d.id;
-      if (email) deletedSet.add(String(email).trim().toLowerCase());
+    const res = await adminDbRequest<AdminDbListResponse<any>>({
+      op: 'list',
+      collection: 'subscribers',
     });
-  } catch (err) {
-    console.warn('Could not fetch deleted_subscribers from Firestore:', err);
-  }
 
-  try {
-    const subscribersRef = collection(db, 'subscribers');
-    // Simple fetch without orderBy query to avoid missing index errors
-    const snapshot = await fetchWithTimeout(getDocs(subscribersRef));
-    
-    const firestoreList: NewsletterSubscriber[] = [];
-    if (!snapshot.empty) {
-      snapshot.forEach((docSnap) => {
-        firestoreList.push({ id: docSnap.id, ...docSnap.data() } as NewsletterSubscriber);
-      });
-    }
+    const firestoreList: NewsletterSubscriber[] = (res.items || []).map(
+      (item) => ({ ...item, id: item.id } as NewsletterSubscriber)
+    );
 
     const emailMap = new Map<string, NewsletterSubscriber>();
     [...firestoreList, ...localSubscribers].forEach((sub) => {
@@ -1639,7 +1736,7 @@ export const getNewsletterSubscribers = async (): Promise<NewsletterSubscriber[]
 
     return result;
   } catch (err) {
-    console.warn('Failed to load subscribers from Firestore:', err);
+    console.warn('Failed to load subscribers from admin API:', err);
   }
 
   if (!isInitialized && localSubscribers.length === 0) {
@@ -1660,33 +1757,56 @@ export const getNewsletterSubscribers = async (): Promise<NewsletterSubscriber[]
 };
 
 /**
- * Real-time Newsletter Subscribers Listener for Admin Dashboard
+ * Real-time Newsletter Subscribers Listener for Admin Dashboard (backed by POST /api/admin/db polling)
  */
 export const subscribeToNewsletterSubscribers = (
   callback: (subscribers: NewsletterSubscriber[]) => void
 ): (() => void) => {
-  try {
-    const subscribersRef = collection(db, 'subscribers');
-    const unsubscribe = onSnapshot(
-      subscribersRef,
-      (snapshot) => {
-        const firestoreList: NewsletterSubscriber[] = [];
-        snapshot.forEach((docSnap) => {
-          firestoreList.push({ id: docSnap.id, ...docSnap.data() } as NewsletterSubscriber);
-        });
-        firestoreList.sort((a, b) => (b.subscribedAt || '').localeCompare(a.subscribedAt || ''));
-        localStorage.setItem('maison_subscribers', safeJsonStringify(firestoreList));
-        callback(firestoreList);
-      },
-      (err) => {
-        console.warn('Realtime subscribers listener error:', err);
+  let isActive = true;
+  let inFlight = false;
+
+  const pollSubscribers = async () => {
+    if (!isActive || inFlight || !getAdminBearerToken()) return;
+    inFlight = true;
+    try {
+      const list = await getNewsletterSubscribers();
+      if (isActive) {
+        callback(list);
       }
-    );
-    return unsubscribe;
-  } catch (error) {
-    console.warn('Could not initialize realtime subscribers listener:', error);
-    return () => {};
+    } catch (err) {
+      console.warn('Admin subscribers sync error:', err);
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  void pollSubscribers();
+
+  const intervalId = typeof window !== 'undefined'
+    ? window.setInterval(() => {
+        if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+          void pollSubscribers();
+        }
+      }, 15000)
+    : undefined;
+
+  const handleFocus = () => {
+    void pollSubscribers();
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', handleFocus);
   }
+
+  return () => {
+    isActive = false;
+    if (intervalId !== undefined && typeof window !== 'undefined') {
+      window.clearInterval(intervalId);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', handleFocus);
+    }
+  };
 };
 
 export const deleteNewsletterSubscriberAdmin = async (
@@ -1695,8 +1815,6 @@ export const deleteNewsletterSubscriberAdmin = async (
 ): Promise<boolean> => {
   const cleanEmail = (targetEmail || idOrEmail).trim().toLowerCase();
   const emailDocId = cleanEmail.replace(/[^a-z0-9]/g, '_');
-
-  console.log(`[DELETE SUBSCRIBER] Attempting persistent deletion for email: ${cleanEmail}, id: ${idOrEmail}`);
 
   // 1. Mark in localStorage deleted_subscribers & prune maison_subscribers
   try {
@@ -1726,36 +1844,45 @@ export const deleteNewsletterSubscriberAdmin = async (
     console.error('Error updating localStorage on delete:', e);
   }
 
-  // 2. Mark as deleted in Firestore deleted_subscribers collection & remove from subscribers collection
+  // 2. Delete matching subscriber documents via POST /api/admin/db
   try {
-    if (emailDocId) {
-      await setDoc(doc(db, 'deleted_subscribers', emailDocId), {
-        email: cleanEmail,
-        deletedAt: new Date().toISOString(),
-      });
-    }
+    const idsToDelete = new Set<string>();
+    const isSafeDocId = (val: string) =>
+      typeof val === 'string' && val.length > 0 && val.length <= 128 && !val.includes('/') && val !== '.' && val !== '..';
 
-    const deleteTasks: Promise<void>[] = [];
-
-    if (idOrEmail) {
-      deleteTasks.push(deleteDoc(doc(db, 'subscribers', idOrEmail)).catch(() => {}));
+    if (isSafeDocId(idOrEmail)) {
+      idsToDelete.add(idOrEmail);
     }
-    if (emailDocId && emailDocId !== idOrEmail) {
-      deleteTasks.push(deleteDoc(doc(db, 'subscribers', emailDocId)).catch(() => {}));
+    if (isSafeDocId(emailDocId)) {
+      idsToDelete.add(emailDocId);
     }
 
     if (cleanEmail.includes('@')) {
-      const q = query(collection(db, 'subscribers'), where('email', '==', cleanEmail));
-      const snap = await getDocs(q);
-      snap.forEach((d) => {
-        deleteTasks.push(deleteDoc(d.ref).catch(() => {}));
-      });
+      const matched = await adminDbRequest<AdminDbListResponse<any>>({
+        op: 'list',
+        collection: 'subscribers',
+        where: { field: 'email', op: '==', value: cleanEmail },
+      }).catch(() => ({ ok: true as const, items: [] }));
+
+      for (const item of matched.items || []) {
+        if (item && typeof item.id === 'string' && isSafeDocId(item.id)) {
+          idsToDelete.add(item.id);
+        }
+      }
     }
 
-    await Promise.all(deleteTasks);
-    console.log(`[DELETE SUBSCRIBER SUCCESS] Email ${cleanEmail} permanently deleted.`);
+    await Promise.all(
+      Array.from(idsToDelete).map((docId) =>
+        adminDbRequest({
+          op: 'delete',
+          collection: 'subscribers',
+          id: docId,
+        }).catch(() => {})
+      )
+    );
   } catch (e) {
-    console.warn('Could not complete Firestore deletion:', e);
+    console.warn('Could not complete subscriber deletion:', e);
+    throw e;
   }
 
   return true;
@@ -1768,11 +1895,7 @@ export const saveNewsletterCampaignAdmin = async (
   previewText?: string,
   promoCode?: string
 ): Promise<NewsletterCampaign> => {
-  const campaignsRef = collection(db, 'newsletterCampaigns');
-  const newDocRef = doc(campaignsRef);
-  
-  const campaignData: NewsletterCampaign = {
-    id: newDocRef.id,
+  const payload = {
     title,
     previewText: previewText || '',
     content,
@@ -1782,11 +1905,24 @@ export const saveNewsletterCampaignAdmin = async (
     status: 'تم الإرسال بنجاح',
   };
 
+  let campaignId = `camp_${Date.now()}`;
   try {
-    await setDoc(newDocRef, campaignData);
+    const res = await adminDbRequest<AdminDbWriteResponse<NewsletterCampaign>>({
+      op: 'add',
+      collection: 'newsletterCampaigns',
+      data: sanitizeForFirestore(payload),
+    });
+    if (res && res.id) {
+      campaignId = res.id;
+    }
   } catch (err) {
-    console.warn('Could not save campaign to Firestore:', err);
+    console.warn('Could not save campaign via admin API:', err);
   }
+
+  const campaignData: NewsletterCampaign = {
+    id: campaignId,
+    ...payload,
+  };
 
   try {
     const existing = JSON.parse(localStorage.getItem('maison_campaigns') || '[]');
@@ -1805,26 +1941,25 @@ export const getNewsletterCampaignsAdmin = async (): Promise<NewsletterCampaign[
   );
 
   try {
-    const campaignsRef = collection(db, 'newsletterCampaigns');
-    const snapshot = await fetchWithTimeout(getDocs(campaignsRef));
-    if (!snapshot.empty) {
-      const firestoreList: NewsletterCampaign[] = [];
-      snapshot.forEach((docSnap) => {
-        firestoreList.push({ id: docSnap.id, ...docSnap.data() } as NewsletterCampaign);
-      });
-      firestoreList.sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
-      localStorage.setItem('maison_campaigns', safeJsonStringify(firestoreList));
-      return firestoreList;
-    }
+    const res = await adminDbRequest<AdminDbListResponse<any>>({
+      op: 'list',
+      collection: 'newsletterCampaigns',
+    });
+    const firestoreList: NewsletterCampaign[] = (res.items || []).map(
+      (item) => ({ ...item, id: item.id } as NewsletterCampaign)
+    );
+    firestoreList.sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
+    localStorage.setItem('maison_campaigns', safeJsonStringify(firestoreList));
+    return firestoreList;
   } catch (err) {
-    console.warn('Failed to load campaigns from Firestore:', err);
+    console.warn('Failed to load campaigns from admin API:', err);
   }
 
   return localCampaigns;
 };
 
 /**
- * Real-time Newsletter Campaigns Listener for Admin Dashboard
+ * Real-time Newsletter Campaigns Listener for Admin Dashboard (backed by POST /api/admin/db polling)
  */
 export const subscribeToNewsletterCampaigns = (
   callback: (campaigns: NewsletterCampaign[]) => void
@@ -1836,28 +1971,51 @@ export const subscribeToNewsletterCampaigns = (
     }
   } catch {}
 
-  try {
-    const campaignsRef = collection(db, 'newsletterCampaigns');
-    const unsubscribe = onSnapshot(
-      campaignsRef,
-      (snapshot) => {
-        const firestoreList: NewsletterCampaign[] = [];
-        snapshot.forEach((docSnap) => {
-          firestoreList.push({ id: docSnap.id, ...docSnap.data() } as NewsletterCampaign);
-        });
-        firestoreList.sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
-        localStorage.setItem('maison_campaigns', safeJsonStringify(firestoreList));
-        callback(firestoreList);
-      },
-      (err) => {
-        console.warn('Realtime campaigns listener notice:', err);
+  let isActive = true;
+  let inFlight = false;
+
+  const pollCampaigns = async () => {
+    if (!isActive || inFlight || !getAdminBearerToken()) return;
+    inFlight = true;
+    try {
+      const list = await getNewsletterCampaignsAdmin();
+      if (isActive) {
+        callback(list);
       }
-    );
-    return unsubscribe;
-  } catch (error) {
-    console.warn('Could not initialize realtime campaigns listener:', error);
-    return () => {};
+    } catch (err) {
+      console.warn('Admin campaigns sync notice:', err);
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  void pollCampaigns();
+
+  const intervalId = typeof window !== 'undefined'
+    ? window.setInterval(() => {
+        if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+          void pollCampaigns();
+        }
+      }, 15000)
+    : undefined;
+
+  const handleFocus = () => {
+    void pollCampaigns();
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', handleFocus);
   }
+
+  return () => {
+    isActive = false;
+    if (intervalId !== undefined && typeof window !== 'undefined') {
+      window.clearInterval(intervalId);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', handleFocus);
+    }
+  };
 };
 
 // ==========================================
@@ -2268,14 +2426,16 @@ export const exportFirestoreProductsBackup = async (): Promise<{
   totalProducts: number;
   products: any[];
 }> => {
-  const productsRef = collection(db, 'products');
-  const snapshot = await fetchWithTimeout(getDocs(productsRef), 15000);
-  const rawProducts: any[] = [];
-  snapshot.forEach((docSnap) => {
-    if (!isBannedProductId(docSnap.id)) {
-      rawProducts.push({ id: docSnap.id, ...docSnap.data() });
-    }
+  const res = await adminDbRequest<AdminDbListResponse<any>>({
+    op: 'list',
+    collection: 'products',
   });
+  const rawProducts: any[] = [];
+  for (const item of res.items || []) {
+    if (item && item.id && !isBannedProductId(String(item.id))) {
+      rawProducts.push({ ...item, id: String(item.id) });
+    }
+  }
 
   return {
     exportedAt: new Date().toISOString(),
@@ -2309,7 +2469,13 @@ export const syncAllProductsToFirestore = async (
 
     const batchPromises = listToUpload.map((prod) => {
       const sanitized = sanitizeProduct(prod);
-      return setDoc(doc(db, 'products', sanitized.id), sanitizeForFirestore(sanitized), { merge: true });
+      return adminDbRequest({
+        op: 'set',
+        collection: 'products',
+        id: sanitized.id,
+        data: sanitizeForFirestore(sanitized),
+        merge: true,
+      });
     });
     await Promise.all(batchPromises);
 
@@ -2361,10 +2527,15 @@ export const saveProductAdmin = async (
   } catch {}
   notifyStoreStateChanged('products', sortedList);
 
-  // 3. Write directly to Firestore (remove any deleted tombstone in parallel without blocking the write)
-  deleteDoc(doc(db, 'deleted_products', sanitized.id)).catch(() => {});
+  // 3. Persist via POST /api/admin/db
   try {
-    await setDoc(doc(db, 'products', sanitized.id), payload, { merge: true });
+    await adminDbRequest({
+      op: 'set',
+      collection: 'products',
+      id: sanitized.id,
+      data: payload,
+      merge: true,
+    });
   } catch (error) {
     console.error('Failed to save product in Firestore:', error);
     throw error;
@@ -2405,22 +2576,17 @@ export const deleteProductAdmin = async (
   } catch {}
   notifyStoreStateChanged('products', filtered);
 
-  // 2. Delete document & record tombstone in Firestore in parallel
-  await Promise.all([
-    deleteDoc(doc(db, 'products', cleanId)).catch((error) => {
-      console.error('Failed to delete product from Firestore:', error);
-    }),
-    setDoc(
-      doc(db, 'deleted_products', cleanId),
-      {
-        productId: cleanId,
-        deletedAt: new Date().toISOString(),
-      },
-      { merge: true }
-    ).catch((err) => {
-      console.warn('Failed to record deleted product in Firestore:', err);
-    }),
-  ]);
+  // 2. Delete document via POST /api/admin/db
+  try {
+    await adminDbRequest({
+      op: 'delete',
+      collection: 'products',
+      id: cleanId,
+    });
+  } catch (error) {
+    console.error('Failed to delete product from Firestore:', error);
+    throw error;
+  }
 
   return filtered;
 };
@@ -2460,50 +2626,52 @@ export const deleteMultipleProductsAdmin = async (
   } catch {}
   notifyStoreStateChanged('products', filtered);
 
-  // 2. Delete documents from Firestore and record tombstones in parallel
-  const batchPromises: Promise<void>[] = [];
-  productIds.forEach((id) => {
-    const cleanId = id.trim();
-    batchPromises.push(deleteDoc(doc(db, 'products', cleanId)).catch(() => {}));
-    batchPromises.push(
-      setDoc(doc(db, 'deleted_products', cleanId), {
-        productId: cleanId,
-        deletedAt: new Date().toISOString(),
-      }, { merge: true }).catch(() => {})
-    );
-  });
-  await Promise.all(batchPromises);
+  // 2. Delete documents via POST /api/admin/db in parallel
+  await Promise.all(
+    productIds.map((id) =>
+      adminDbRequest({
+        op: 'delete',
+        collection: 'products',
+        id: id.trim(),
+      })
+    )
+  );
 
   return filtered;
 };
 
 export const resetDefaultProductsAdmin = async (): Promise<Product[]> => {
   try {
-    // 1. Clear deleted_products tombstones in Firestore
-    const deletedSnap = await getDocs(collection(db, 'deleted_products'));
-    const delPromises: Promise<void>[] = [];
-    deletedSnap.forEach((docSnap) => {
-      delPromises.push(deleteDoc(doc(db, 'deleted_products', docSnap.id)));
-    });
-    await Promise.all(delPromises);
-
     try {
       localStorage.removeItem('maison_deleted_products');
     } catch {}
 
-    // 2. Clear current products in Firestore
-    const productsRef = collection(db, 'products');
-    const snapshot = await getDocs(productsRef);
-    const deletePromises: Promise<void>[] = [];
-    snapshot.forEach((docSnap) => {
-      deletePromises.push(deleteDoc(doc(db, 'products', docSnap.id)));
+    // 1. Clear current products via POST /api/admin/db
+    const listRes = await adminDbRequest<AdminDbListResponse<any>>({
+      op: 'list',
+      collection: 'products',
     });
+    const deletePromises = (listRes.items || [])
+      .filter((item) => item && item.id)
+      .map((item) =>
+        adminDbRequest({
+          op: 'delete',
+          collection: 'products',
+          id: String(item.id),
+        })
+      );
     await Promise.all(deletePromises);
 
-    // 3. Reseed default catalog
+    // 2. Reseed default catalog
     const safeDefaults = PRODUCTS.filter((p) => !isBannedProductId(p.id));
     for (const prod of safeDefaults) {
-      await setDoc(doc(db, 'products', prod.id), sanitizeForFirestore(prod), { merge: true });
+      await adminDbRequest({
+        op: 'set',
+        collection: 'products',
+        id: prod.id,
+        data: sanitizeForFirestore(prod),
+        merge: true,
+      });
     }
 
     try {
@@ -2817,14 +2985,19 @@ export const saveStoreSettingsAdmin = async (
 
   notifyStoreStateChanged('settings', newSettings);
 
-  // 2. Persist to Firestore
+  // 2. Persist via POST /api/admin/db
   try {
-    const settingsDocRef = doc(db, 'settings', 'store');
-    await setDoc(settingsDocRef, sanitizeForFirestore(newSettings), { merge: true });
+    await adminDbRequest({
+      op: 'set',
+      collection: 'settings',
+      id: 'store',
+      data: sanitizeForFirestore(newSettings),
+      merge: true,
+    });
     return newSettings;
   } catch (error) {
-    console.warn('Failed to save store settings in Firestore, saved locally:', error);
-    return newSettings;
+    console.error('Failed to save store settings via admin API:', error);
+    throw error;
   }
 };
 
@@ -2921,16 +3094,20 @@ export const savePromoCodeAdmin = async (
   promoData: PromoCode
 ): Promise<boolean> => {
   try {
-    // Remove from deleted tracking if re-added
+    // Remove from local deleted tracking if re-added
     try {
       const deletedPromos: string[] = JSON.parse(localStorage.getItem('maison_deleted_promos') || '[]');
       const filtered = deletedPromos.filter((id) => id !== promoData.id);
       localStorage.setItem('maison_deleted_promos', safeJsonStringify(filtered));
-      await deleteDoc(doc(db, 'deleted_promos', promoData.id)).catch(() => {});
     } catch {}
 
-    const promoDocRef = doc(db, 'promoCodes', promoData.id);
-    await setDoc(promoDocRef, sanitizeForFirestore(promoData), { merge: true });
+    await adminDbRequest({
+      op: 'set',
+      collection: 'promoCodes',
+      id: promoData.id,
+      data: sanitizeForFirestore(promoData),
+      merge: true,
+    });
     
     try {
       const existing: PromoCode[] = JSON.parse(localStorage.getItem('maison_promos') || '[]');
@@ -2941,7 +3118,7 @@ export const savePromoCodeAdmin = async (
 
     return true;
   } catch (error) {
-    console.error('Failed to save promo code to Firestore:', error);
+    console.error('Failed to save promo code via admin API:', error);
     throw error;
   }
 };
@@ -2950,7 +3127,11 @@ export const deletePromoCodeAdmin = async (
   promoId: string
 ): Promise<boolean> => {
   try {
-    await deleteDoc(doc(db, 'promoCodes', promoId)).catch(() => {});
+    await adminDbRequest({
+      op: 'delete',
+      collection: 'promoCodes',
+      id: promoId,
+    });
 
     try {
       const existing: PromoCode[] = JSON.parse(localStorage.getItem('maison_promos') || '[]');
@@ -2965,16 +3146,9 @@ export const deletePromoCodeAdmin = async (
       }
     } catch {}
 
-    try {
-      await setDoc(doc(db, 'deleted_promos', promoId), {
-        promoId,
-        deletedAt: new Date().toISOString(),
-      }, { merge: true });
-    } catch {}
-
     return true;
   } catch (error) {
-    console.error('Failed to delete promo code from Firestore:', error);
+    console.error('Failed to delete promo code via admin API:', error);
     throw error;
   }
 };
@@ -2983,7 +3157,11 @@ export const deleteNewsletterCampaignAdmin = async (
   campaignId: string
 ): Promise<boolean> => {
   try {
-    await deleteDoc(doc(db, 'newsletterCampaigns', campaignId)).catch(() => {});
+    await adminDbRequest({
+      op: 'delete',
+      collection: 'newsletterCampaigns',
+      id: campaignId,
+    });
     try {
       const existing: NewsletterCampaign[] = JSON.parse(localStorage.getItem('maison_campaigns') || '[]');
       const filtered = existing.filter((c) => c.id !== campaignId);
@@ -3034,13 +3212,16 @@ export const migrateFirestoreCloudinaryUrls = async (): Promise<{
 
   try {
     // 1. Products Migration
-    const productsRef = collection(db, 'products');
-    const prodSnap = await getDocs(productsRef);
-    const prodUpdates: Promise<void>[] = [];
+    const prodListRes = await adminDbRequest<AdminDbListResponse<any>>({
+      op: 'list',
+      collection: 'products',
+    });
+    const prodUpdates: Promise<unknown>[] = [];
 
-    prodSnap.forEach((docSnap) => {
-      if (isBannedProductId(docSnap.id)) return;
-      const data = docSnap.data() as Product;
+    for (const item of prodListRes.items || []) {
+      const docId = String(item?.id || '');
+      if (!docId || isBannedProductId(docId)) continue;
+      const data = item as Product;
       const originalImages = Array.isArray(data.images) ? data.images : ((data as any).imageUrl ? [(data as any).imageUrl] : []);
       const originalColors = Array.isArray(data.colors) ? data.colors : [];
 
@@ -3061,41 +3242,59 @@ export const migrateFirestoreCloudinaryUrls = async (): Promise<{
         migratedProducts++;
         const sanitized = sanitizeProduct({
           ...data,
-          id: docSnap.id,
+          id: docId,
           images: updatedImages,
           colors: updatedColors,
         });
         prodUpdates.push(
-          setDoc(doc(db, 'products', docSnap.id), sanitizeForFirestore(sanitized), { merge: true })
+          adminDbRequest({
+            op: 'set',
+            collection: 'products',
+            id: docId,
+            data: sanitizeForFirestore(sanitized),
+            merge: true,
+          })
         );
       }
-    });
+    }
     await Promise.all(prodUpdates);
 
     // 2. Categories Migration
-    const catsRef = collection(db, 'categories');
-    const catSnap = await getDocs(catsRef);
-    const catUpdates: Promise<void>[] = [];
+    const catListRes = await adminDbRequest<AdminDbListResponse<any>>({
+      op: 'list',
+      collection: 'categories',
+    });
+    const catUpdates: Promise<unknown>[] = [];
 
-    catSnap.forEach((docSnap) => {
-      const data = docSnap.data() as Category;
-      if (data.imageUrl) {
+    for (const item of catListRes.items || []) {
+      const docId = String(item?.id || '');
+      const data = item as Category;
+      if (docId && data.imageUrl) {
         const optimized = ensureAutoOptimizedCloudinaryUrl(data.imageUrl);
         if (optimized !== data.imageUrl) {
           migratedCategories++;
           catUpdates.push(
-            setDoc(doc(db, 'categories', docSnap.id), { imageUrl: optimized }, { merge: true })
+            adminDbRequest({
+              op: 'set',
+              collection: 'categories',
+              id: docId,
+              data: { imageUrl: optimized },
+              merge: true,
+            })
           );
         }
       }
-    });
+    }
     await Promise.all(catUpdates);
 
     // 3. Settings Migration
-    const settingsDocRef = doc(db, 'settings', 'store');
-    const settingsSnap = await getDoc(settingsDocRef);
-    if (settingsSnap.exists()) {
-      const sData = settingsSnap.data() as StoreSettings;
+    const settingsRes = await adminDbRequest<AdminDbGetResponse<StoreSettings>>({
+      op: 'get',
+      collection: 'settings',
+      id: 'store',
+    });
+    if (settingsRes.exists && settingsRes.item) {
+      const sData = settingsRes.item;
       let sUpdateNeeded = false;
       const updatedS: any = {};
 
@@ -3123,17 +3322,27 @@ export const migrateFirestoreCloudinaryUrls = async (): Promise<{
 
       if (sUpdateNeeded) {
         migratedSettings = true;
-        await setDoc(settingsDocRef, sanitizeForFirestore(updatedS), { merge: true });
+        await adminDbRequest({
+          op: 'set',
+          collection: 'settings',
+          id: 'store',
+          data: sanitizeForFirestore(updatedS),
+          merge: true,
+        });
       }
     }
 
     // 4. Reviews Migration
-    const revsRef = collection(db, 'reviews');
-    const revsSnap = await getDocs(revsRef);
-    const revUpdates: Promise<void>[] = [];
+    const revsListRes = await adminDbRequest<AdminDbListResponse<any>>({
+      op: 'list',
+      collection: 'reviews',
+    });
+    const revUpdates: Promise<unknown>[] = [];
 
-    revsSnap.forEach((docSnap) => {
-      const rData = docSnap.data() as SavedReview;
+    for (const item of revsListRes.items || []) {
+      const docId = String(item?.id || '');
+      if (!docId) continue;
+      const rData = item as SavedReview;
       let rNeedsUpdate = false;
       let userPhoto = rData.userPhoto;
       if (userPhoto) {
@@ -3156,17 +3365,19 @@ export const migrateFirestoreCloudinaryUrls = async (): Promise<{
       if (rNeedsUpdate) {
         migratedReviews++;
         revUpdates.push(
-          setDoc(
-            doc(db, 'reviews', docSnap.id),
-            {
+          adminDbRequest({
+            op: 'set',
+            collection: 'reviews',
+            id: docId,
+            data: {
               ...(userPhoto ? { userPhoto } : {}),
               ...(images ? { images } : {}),
             },
-            { merge: true }
-          )
+            merge: true,
+          })
         );
       }
-    });
+    }
     await Promise.all(revUpdates);
 
     console.log(
