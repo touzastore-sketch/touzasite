@@ -599,7 +599,7 @@ export const subscribeToOrdersAdmin = (
         if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
           void pollOrders();
         }
-      }, 15000)
+      }, 30000)
     : undefined;
 
   const handleFocus = () => {
@@ -698,7 +698,7 @@ const cleanOrderObject = (data: any): SavedOrder => {
   };
 };
 
-// Save Order in top-level 'orders' collection (supports both registered users and guest WhatsApp orders)
+// Save Order via POST /api/orders (supports both registered users and guest WhatsApp orders)
 export const saveUserOrder = async (
   userId?: string,
   userEmail?: string,
@@ -708,48 +708,50 @@ export const saveUserOrder = async (
 
   const finalUserId = userId || ('guest_' + (orderData.shippingAddress?.phone?.replace(/\D/g, '') || Date.now()));
   const finalEmail = userEmail || (orderData.shippingAddress?.phone ? `${orderData.shippingAddress.phone}@touza-guest.com` : 'guest@touza.com');
-  
-  // Create document directly in top-level 'orders' collection
-  const orderRef = doc(collection(db, 'orders'));
   const createdAtIso = new Date().toISOString();
 
-  const firestoreOrder = {
-    id: orderRef.id,
+  const payload = {
     userId: finalUserId,
     userEmail: finalEmail,
     ...orderData,
-    createdAt: serverTimestamp(),
   };
+
+  const response = await fetch('/api/orders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: safeJsonStringify(payload),
+  });
+
+  const contentType = response.headers.get('content-type') || '';
+  const result = contentType.includes('application/json')
+    ? await response.json().catch(() => null)
+    : null;
+
+  if (!response.ok || !result?.ok || typeof result.id !== 'string') {
+    const serverMsg =
+      result && typeof result.error === 'string'
+        ? result.error
+        : `HTTP ${response.status} ${response.statusText}`.trim();
+    throw new Error(`Order submission failed: ${serverMsg}`);
+  }
 
   const returnOrder: SavedOrder = {
-    id: orderRef.id,
+    ...orderData,
+    id: result.id,
     userId: finalUserId,
     userEmail: finalEmail,
-    ...orderData,
     createdAt: createdAtIso,
   };
-
-  // Save to top-level 'orders' collection
-  await setDoc(orderRef, firestoreOrder);
-
-  // Also save to user subcollection if registered user exists
-  if (userId) {
-    try {
-      const userSubcollRef = doc(db, 'users', userId, 'orders', orderRef.id);
-      await setDoc(userSubcollRef, firestoreOrder);
-    } catch (err) {
-      console.warn('Non-fatal error saving order to user subcollection:', err);
-    }
-  }
 
   // Update admin orders cache immediately
   try {
     const cachedOrdersStr = localStorage.getItem('maison_orders_cache');
     const cachedOrders: SavedOrder[] = cachedOrdersStr ? JSON.parse(cachedOrdersStr) : [];
-    if (!cachedOrders.some((o) => o.id === returnOrder.id)) {
-      cachedOrders.unshift(returnOrder);
-      localStorage.setItem('maison_orders_cache', safeJsonStringify(cachedOrders));
-    }
+    const filtered = cachedOrders.filter(
+      (o) => o.id !== returnOrder.id && o.orderNumber !== returnOrder.orderNumber
+    );
+    filtered.unshift(returnOrder);
+    localStorage.setItem('maison_orders_cache', safeJsonStringify(filtered));
     // Dispatch custom event for real-time instant reflection in Admin Dashboard
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('touza_order_created', { detail: returnOrder }));

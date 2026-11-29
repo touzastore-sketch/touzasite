@@ -238,7 +238,7 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
     setStep('payment');
   };
 
-  const handlePlaceOrder = () => {
+  const handlePlaceOrder = async () => {
     setSubmitError('');
 
     if (!address.fullName.trim() || !address.phone.trim() || !address.street.trim() || !address.city.trim()) {
@@ -341,30 +341,30 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
       createdAt: new Date().toISOString(),
     };
 
-    // 1. Immediately store order in local cache & notify Admin Dashboard in 0ms
+    // 1. Await POST /api/orders before opening WhatsApp; if it fails, log real error and still proceed
     try {
-      const cached: SavedOrder[] = JSON.parse(localStorage.getItem('maison_orders_cache') || '[]');
-      if (!cached.some((o) => o.id === orderToSave.id || o.orderNumber === orderToSave.orderNumber)) {
-        cached.unshift(orderToSave);
-        localStorage.setItem('maison_orders_cache', JSON.stringify(cached));
+      await saveUserOrder(user?.uid, user?.email, orderToSave);
+    } catch (orderErr) {
+      console.error('Failed to save checkout order via /api/orders:', orderErr);
+      try {
+        const cached: SavedOrder[] = JSON.parse(localStorage.getItem('maison_orders_cache') || '[]');
+        if (!cached.some((o) => o.id === orderToSave.id || o.orderNumber === orderToSave.orderNumber)) {
+          cached.unshift(orderToSave);
+          localStorage.setItem('maison_orders_cache', JSON.stringify(cached));
+        }
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('touza_order_created', { detail: orderToSave }));
+        }
+      } catch (cacheErr) {
+        console.warn('Cache order write note:', cacheErr);
       }
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('touza_order_created', { detail: orderToSave }));
-      }
-    } catch (cacheErr) {
-      console.warn('Cache order write note:', cacheErr);
     }
-
-    // 2. Fire background async save to Firestore without blocking WhatsApp redirect
-    saveUserOrder(user?.uid, user?.email, orderToSave).catch((fsErr) => {
-      console.warn('Background Firestore order sync note:', fsErr);
-    });
 
     if (appliedPromoCode && onUsePromoCode) {
       onUsePromoCode(appliedPromoCode.id).catch(() => {});
     }
 
-    // 3. Track TikTok Pixel
+    // 2. Track TikTok Pixel
     try {
       trackTikTokPurchase({
         orderNumber: generatedOrderNum,
@@ -379,7 +379,7 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
       });
     } catch {}
 
-    // 4. Open WhatsApp synchronously inside the user click gesture so mobile/desktop browsers never block it
+    // 3. Open WhatsApp after /api/orders completes (or fails)
     try {
       const link = document.createElement('a');
       link.href = generatedWaUrl;
@@ -394,7 +394,7 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
       }
     }
 
-    // 5. Update UI state immediately to confirmation screen (with direct fallback button)
+    // 4. Update UI state to confirmation screen (with direct fallback button)
     setOrderNumber(generatedOrderNum);
     setWhatsappOrderUrl(generatedWaUrl);
     setStep('confirmation');

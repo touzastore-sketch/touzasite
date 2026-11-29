@@ -19,6 +19,7 @@ import {
   verifyCurrentAdminPassword,
 } from './lib/adminAuth';
 import { executeAdminDbRequest } from './lib/adminDb';
+import ordersHandler from './api/orders';
 
 async function startServer() {
   const app = express();
@@ -32,6 +33,11 @@ async function startServer() {
       res.setHeader('Expires', '0');
     }
     next();
+  });
+
+  // Public checkout order submission endpoint (50 KB limit enforced inside handler)
+  app.all('/api/orders', (req, res) => {
+    void ordersHandler(req, res);
   });
 
   app.use('/api/admin/db', express.json({ limit: '1mb' }));

@@ -770,6 +770,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   }, [isAuthenticated]);
 
+  // Refresh Orders tab via /api/admin/db on open and every 30 seconds while open
+  useEffect(() => {
+    if (!isAuthenticated || activeTab !== 'orders') return;
+    let active = true;
+    const refreshOrders = () => {
+      getAllOrdersAdmin()
+        .then((latestOrders) => {
+          if (active) {
+            setOrders(latestOrders);
+            setLoadingOrders(false);
+          }
+        })
+        .catch(() => {
+          if (active) setLoadingOrders(false);
+        });
+    };
+    refreshOrders();
+    const intervalId = window.setInterval(refreshOrders, 30000);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [isAuthenticated, activeTab]);
+
   const handleConfirmDeleteReview = async () => {
     if (!reviewToDelete) return;
     const revId = reviewToDelete.id;
