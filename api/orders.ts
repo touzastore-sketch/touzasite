@@ -178,10 +178,20 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
     if (
       !isPlainObject(shippingAddress) ||
-      typeof shippingAddress.phone !== 'string' ||
-      shippingAddress.phone.trim().length === 0
+      typeof shippingAddress.phone !== 'string'
     ) {
-      sendJson(res, 400, { error: 'Order must include shippingAddress.phone.' });
+      sendJson(res, 400, { error: 'اكتب رقم موبايل مصري صحيح من 11 رقم' });
+      return;
+    }
+
+    const normalizedPhone = shippingAddress.phone
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[\s-]/g, '')
+      .trim();
+
+    if (!/^01[0125]\d{8}$/.test(normalizedPhone)) {
+      sendJson(res, 400, { error: 'اكتب رقم موبايل مصري صحيح من 11 رقم' });
       return;
     }
 
@@ -193,6 +203,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     const sanitized = sanitizeInputData(body) as Record<string, unknown>;
     delete sanitized.id;
     delete sanitized.createdAt;
+    if (isPlainObject(sanitized.shippingAddress)) {
+      sanitized.shippingAddress.phone = normalizedPhone;
+    }
 
     const db = getAdminFirestore();
     const docRef = db.collection('orders').doc();

@@ -54,6 +54,25 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
   const [promoSuccess, setPromoSuccess] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState('');
+  const [phoneError, setPhoneError] = useState('');
+
+  const convertArabicDigitsToEnglish = (raw: string): string =>
+    raw
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+
+  const normalizeEgyptianPhone = (raw: string): string =>
+    convertArabicDigitsToEnglish(raw)
+      .replace(/[\s-]/g, '')
+      .trim();
+
+  const validatePhoneField = (rawPhone: string): string => {
+    const normalized = normalizeEgyptianPhone(rawPhone);
+    if (!/^01[0125]\d{8}$/.test(normalized)) {
+      return 'اكتب رقم موبايل مصري صحيح من 11 رقم';
+    }
+    return '';
+  };
 
   // Customer Shipping & Contact Information (No password or email required)
   const [address, setAddress] = useState<ShippingAddress>({
@@ -227,7 +246,16 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
 
   const handleProceedToPayment = () => {
     setSubmitError('');
-    if (!address.fullName.trim() || !address.phone.trim() || !address.street.trim() || !address.city.trim()) {
+    setPhoneError('');
+
+    const phoneValidationErr = validatePhoneField(address.phone);
+    if (phoneValidationErr) {
+      setPhoneError(phoneValidationErr);
+      setSubmitError(phoneValidationErr);
+      return;
+    }
+
+    if (!address.fullName.trim() || !address.street.trim() || !address.city.trim()) {
       setSubmitError(
         language === 'ar'
           ? 'يرجى ملء بيانات التوصيل الأساسية (الاسم، رقم الموبايل، المحافظة، والعنوان) للمتابعة.'
@@ -240,8 +268,17 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
 
   const handlePlaceOrder = async () => {
     setSubmitError('');
+    setPhoneError('');
 
-    if (!address.fullName.trim() || !address.phone.trim() || !address.street.trim() || !address.city.trim()) {
+    const phoneValidationErr = validatePhoneField(address.phone);
+    if (phoneValidationErr) {
+      setPhoneError(phoneValidationErr);
+      setSubmitError(phoneValidationErr);
+      setStep('shipping');
+      return;
+    }
+
+    if (!address.fullName.trim() || !address.street.trim() || !address.city.trim()) {
       setSubmitError(
         language === 'ar'
           ? 'يرجى ملء بيانات التوصيل (الاسم ورقم الهاتف والعنوان والمحافظة).'
@@ -275,10 +312,12 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
     // Target store WhatsApp number
     const storeWhatsapp = activeSettings?.whatsappNumber || '01070606272';
 
+    const normalizedPhone = normalizeEgyptianPhone(address.phone);
+
     const orderPayload: WhatsAppOrderDetails = {
       orderNumber: generatedOrderNum,
       customerName: address.fullName.trim(),
-      customerPhone: address.phone.trim(),
+      customerPhone: normalizedPhone,
       governorate: address.city.trim(),
       address: address.street.trim(),
       apartment: address.apartment?.trim(),
@@ -303,8 +342,8 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
     const orderToSave: SavedOrder = {
       id: generatedOrderNum,
       orderNumber: generatedOrderNum,
-      userId: user?.uid || ('guest_' + (address.phone.replace(/\D/g, '') || Date.now())),
-      userEmail: user?.email || (address.phone ? `${address.phone}@touza-guest.com` : 'guest@touza.com'),
+      userId: user?.uid || ('guest_' + (normalizedPhone || Date.now())),
+      userEmail: user?.email || (normalizedPhone ? `${normalizedPhone}@touza-guest.com` : 'guest@touza.com'),
       items: cartItems.map((item) => {
         const colorObj = item.product.colors?.find((c) => c.name === item.selectedColor);
         const rawImg = colorObj?.imageUrl || (item.product.images && item.product.images.length > 0 ? item.product.images[0] : '') || '';
@@ -331,7 +370,7 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
         state: address.state || '',
         zipCode: address.zipCode || '',
         country: address.country,
-        phone: address.phone,
+        phone: normalizedPhone,
         notes: orderNotes.trim(),
       },
       paymentMethod: paymentLabel,
@@ -437,9 +476,7 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
             <span className="text-[#c4c7c7]">/</span>
             <span
               onClick={() => {
-                if (address.fullName && address.phone && address.city && address.street) {
-                  setStep('payment');
-                }
+                handleProceedToPayment();
               }}
               className={`cursor-pointer ${
                 step === 'payment' ? 'text-[#000000] font-bold underline' : 'text-[#747878]'
@@ -610,15 +647,40 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
                     </label>
                     <input
                       type="tel"
+                      inputMode="numeric"
+                      maxLength={14}
+                      pattern="01[0125][0-9]{8}"
                       placeholder="010XXXXXXXX"
                       value={address.phone}
-                      onChange={(e) => setAddress({ ...address, phone: e.target.value })}
-                      className="w-full input-minimal py-2.5 px-3.5 border border-[#c4c7c7] rounded-xl text-[14px] sm:text-[15px] dir-ltr text-right rtl:text-right font-mono focus:border-black focus:ring-1 focus:ring-black outline-hidden"
+                      onChange={(e) => {
+                        const val = convertArabicDigitsToEnglish(e.target.value);
+                        setAddress({ ...address, phone: val });
+                        if (phoneError) {
+                          setPhoneError(validatePhoneField(val));
+                        }
+                        if (submitError) {
+                          setSubmitError('');
+                        }
+                      }}
+                      onBlur={() => setPhoneError(validatePhoneField(address.phone))}
+                      aria-invalid={Boolean(phoneError)}
+                      className={`w-full input-minimal py-2.5 px-3.5 border rounded-xl text-[14px] sm:text-[15px] dir-ltr text-right rtl:text-right font-mono outline-hidden ${
+                        phoneError
+                          ? 'border-red-500 focus:border-red-600 focus:ring-1 focus:ring-red-500'
+                          : 'border-[#c4c7c7] focus:border-black focus:ring-1 focus:ring-black'
+                      }`}
                       required
                     />
-                    <p className="text-[11px] text-[#747878] mt-1">
-                      {language === 'ar' ? 'سيتم استخدام هذا الرقم للتواصل معك وتأكيد الطلب وشحنه.' : 'Will be used for order confirmation & delivery.'}
-                    </p>
+                    {phoneError ? (
+                      <p className="text-[12px] text-red-600 font-bold mt-1.5 flex items-center gap-1">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        <span>{phoneError}</span>
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-[#747878] mt-1">
+                        {language === 'ar' ? 'سيتم استخدام هذا الرقم للتواصل معك وتأكيد الطلب وشحنه.' : 'Will be used for order confirmation & delivery.'}
+                      </p>
+                    )}
                   </div>
 
                   <div>
