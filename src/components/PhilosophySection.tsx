@@ -154,9 +154,8 @@ const PhilosophySectionComponent: React.FC<PhilosophySectionProps> = ({
               src={activeImageUrl}
               alt="TOUZA Atelier"
               referrerPolicy="no-referrer"
-              loading="eager"
+              loading="lazy"
               decoding="async"
-              fetchPriority="high"
               onError={(e) => {
                 if (e.currentTarget.src !== DEFAULT_MODEL_IMAGE && !e.currentTarget.src.includes(DEFAULT_MODEL_IMAGE)) {
                   e.currentTarget.src = DEFAULT_MODEL_IMAGE;

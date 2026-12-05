@@ -127,6 +127,8 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
             ref={imgRef}
             src={imgSrc}
             alt={displayName}
+            loading="lazy"
+            decoding="async"
             onLoad={() => setIsLoaded(true)}
             onError={() => {
               if (!hasError) {
