@@ -2717,8 +2717,8 @@ function sanitizeSettings(settings: Partial<StoreSettings>, defaultSettings: Sto
     heroImageUrl,
     philosophyImageUrl,
     // Ensure boolean and numeric shipping fields are preserved properly
-    shippingFree: settings.shippingFree !== undefined ? settings.shippingFree : (defaultSettings.shippingFree ?? true),
-    shippingFee: settings.shippingFee !== undefined ? Number(settings.shippingFee) : (defaultSettings.shippingFee ?? 0),
+    shippingFree: settings.shippingFree !== undefined ? settings.shippingFree : (defaultSettings.shippingFree ?? false),
+    shippingFee: settings.shippingFee !== undefined ? Number(settings.shippingFee) : (defaultSettings.shippingFee ?? 100),
     shippingLabelAr: settings.shippingLabelAr || defaultSettings.shippingLabelAr || 'الشحن داخل مصر',
     shippingLabelEn: settings.shippingLabelEn || defaultSettings.shippingLabelEn || 'Express Delivery',
     shippingNoteAr: settings.shippingNoteAr || defaultSettings.shippingNoteAr || 'شامل جميع الرسوم والتوصيل للمحافظات.',

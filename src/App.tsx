@@ -374,7 +374,7 @@ export const AppContent: React.FC = () => {
     shippingAr: 'نوفر خدمة التوصيل السريع لجميع محافظات مصر (القاهرة والجيزة خلال 24-48 ساعة، وباقي المحافظات خلال 2-4 أيام عمل).',
     shippingEn: 'Express delivery nationwide across Egypt (Cairo & Giza within 24-48 hrs, other governorates within 2-4 business days).',
     shippingFree: false,
-    shippingFee: 40,
+    shippingFee: 100,
     shippingLabelAr: 'الشحن داخل مصر',
     shippingLabelEn: 'Express Delivery',
     shippingNoteAr: 'شامل جميع الرسوم والتوصيل للمحافظات.',
