@@ -57,6 +57,11 @@ import {
   trackTikTokAddToCart,
   trackTikTokViewContent,
 } from './utils/tiktokPixel';
+import {
+  initMetaPixel,
+  trackMetaPageView,
+  trackMetaAddToCart,
+} from './utils/metaPixel';
 
 // Lazy-loaded Views for ultra-fast initial bundle & instant startup
 const ProductDetail = lazy(() => import('./components/ProductDetail').then((m) => ({ default: m.ProductDetail })));
@@ -679,14 +684,16 @@ export const AppContent: React.FC = () => {
   // Firebase User state
   const [user, setUser] = useState<User | null>(null);
 
-  // Initialize TikTok Pixel once
+  // Initialize Pixels once
   useEffect(() => {
     initTikTokPixel();
+    initMetaPixel();
   }, []);
 
   // Track PageView on view change
   useEffect(() => {
     trackTikTokPageView(currentView);
+    trackMetaPageView();
   }, [currentView]);
 
   useEffect(() => {
@@ -979,11 +986,12 @@ export const AppContent: React.FC = () => {
       ];
     });
 
-    // Track TikTok Pixel AddToCart event with real product data
+    // Track TikTok & Meta Pixel AddToCart event with real product data
     try {
       trackTikTokAddToCart(product, 1, color, size, 'EGP');
+      trackMetaAddToCart(product, 1, color, size, 'EGP');
     } catch (ttErr) {
-      console.debug('TikTok Pixel AddToCart error:', ttErr);
+      console.debug('Pixel AddToCart error:', ttErr);
     }
 
     if (openCart) {

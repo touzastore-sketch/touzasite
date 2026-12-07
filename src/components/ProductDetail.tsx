@@ -25,6 +25,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { subscribeToProductReviews, saveProductReview, SavedReview } from '../firebase';
 import { getOptimizedImageUrl } from '../utils/cloudinary';
 import { trackTikTokViewContent } from '../utils/tiktokPixel';
+import { trackMetaViewContent } from '../utils/metaPixel';
 import { getDirectProductWhatsAppUrl } from '../utils/whatsapp';
 import { triggerFlyToCart, triggerBagNudge } from '../utils/flyToCart';
 
@@ -95,6 +96,7 @@ export const ProductDetail: React.FC<ProductDetailProps> = ({
     }
     if (product) {
       trackTikTokViewContent(product, 1, 'EGP');
+      trackMetaViewContent(product, 1, 'EGP');
     }
   }, [product?.id]);
 

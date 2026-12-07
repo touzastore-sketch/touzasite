@@ -21,6 +21,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { getLocalizedProductName } from '../data/products';
 import { saveUserOrder, safeJsonStringify, SavedOrder } from '../firebase';
 import { trackTikTokInitiateCheckout, trackTikTokPurchase } from '../utils/tiktokPixel';
+import { trackMetaInitiateCheckout, trackMetaPurchase } from '../utils/metaPixel';
 import { getWhatsAppOrderUrl, WhatsAppOrderDetails, formatWhatsAppNumber } from '../utils/whatsapp';
 
 interface CheckoutViewProps {
@@ -161,10 +162,11 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
   const shipping = isFreeShipping ? 0 : (Number(activeSettings?.shippingFee) || 0);
   const total = Math.max(0, subtotal - discountAmount + shipping);
 
-  // Trigger TikTok InitiateCheckout event once on mounting CheckoutView
+  // Trigger TikTok & Meta InitiateCheckout event once on mounting CheckoutView
   useEffect(() => {
     if (cartItems && cartItems.length > 0) {
       trackTikTokInitiateCheckout(cartItems, total, 'EGP');
+      trackMetaInitiateCheckout(cartItems, total, 'EGP');
     }
   }, []);
 
@@ -403,9 +405,9 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
       onUsePromoCode(appliedPromoCode.id).catch(() => {});
     }
 
-    // 2. Track TikTok Pixel
+    // 2. Track TikTok & Meta Pixel
     try {
-      trackTikTokPurchase({
+      const purchasePayload = {
         orderNumber: generatedOrderNum,
         items: cartItems.map((item) => ({
           productId: item.product.id,
@@ -415,7 +417,9 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
         })),
         total: total,
         currency: 'EGP',
-      });
+      };
+      trackTikTokPurchase(purchasePayload);
+      trackMetaPurchase(purchasePayload);
     } catch {}
 
     // 3. Open WhatsApp after /api/orders completes (or fails)
